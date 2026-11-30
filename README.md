@@ -87,3 +87,11 @@ single-platform uploads are what left the 0.1.0 releases with no sdist at all.
 ## Licence
 
 Apache-2.0. See `LICENSE` and each package's `NOTICE`.
+
+## Related
+
+<!-- related:begin -->
+- [`algovoi-keystone`](https://github.com/chopmob-cloud/algovoi-keystone): the Keystone L2 SDK for building, governing and verifying agent actions
+- [`algovoi-fabric`](https://github.com/chopmob-cloud/algovoi-fabric): the Fabric composition spine over Keystone
+- [`algovoi-substrate`](https://github.com/chopmob-cloud/algovoi-substrate): the JCS (RFC 8785) canonicalisation substrate underneath
+<!-- related:end -->
