@@ -91,6 +91,8 @@ Apache-2.0. See `LICENSE` and each package's `NOTICE`.
 ## Related
 
 <!-- related:begin -->
+Part of the AlgoVoi **tooling** category — [browse the tooling category](https://github.com/chopmob-cloud?tab=repositories&q=topic%3Atooling).
+
 - [`algovoi-keystone`](https://github.com/chopmob-cloud/algovoi-keystone): the Keystone L2 SDK for building, governing and verifying agent actions
 - [`algovoi-fabric`](https://github.com/chopmob-cloud/algovoi-fabric): the Fabric composition spine over Keystone
 - [`algovoi-substrate`](https://github.com/chopmob-cloud/algovoi-substrate): the JCS (RFC 8785) canonicalisation substrate underneath
