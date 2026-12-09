@@ -2892,3 +2892,36 @@ def test_a_hostile_chain_member_receipt_is_copied_before_truthiness():
     chain = ChainBackend([HostileBackend(lambda f: None)])
     report = asyncio.run(chain.attest(target))
     assert report['attempts'][0]['status'] == 'OK'
+
+
+def test_a_hostile_require_on_direct_chain_construction_is_an_attestation_error():
+    """ChainBackend(require=...) compares require unguarded; a hostile __eq__ must be refused."""
+    from algovoi_keystone_archive.attestations import (
+        ChainBackend, CallableBackend, AttestationError)
+
+    class HostileRequire:
+        def __eq__(self, other):
+            raise RuntimeError('hostile eq')
+        def __ne__(self, other):
+            raise RuntimeError('hostile ne')
+        def __hash__(self):
+            return 1
+
+    with pytest.raises(AttestationError, match='require'):
+        ChainBackend([CallableBackend(lambda f: None)], require=HostileRequire())
+
+
+def test_a_hostile_algorithm_on_direct_rfc3161_construction_is_an_attestation_error():
+    """Rfc3161Backend(algorithm=...) compares algorithm unguarded; a hostile __eq__ must be refused."""
+    from algovoi_keystone_archive.attestations import Rfc3161Backend, AttestationError
+
+    class HostileAlgorithm:
+        def __eq__(self, other):
+            raise RuntimeError('hostile eq')
+        def __ne__(self, other):
+            raise RuntimeError('hostile ne')
+        def __hash__(self):
+            return 1
+
+    with pytest.raises(AttestationError, match='algorithm'):
+        Rfc3161Backend(lambda i: None, algorithm=HostileAlgorithm())

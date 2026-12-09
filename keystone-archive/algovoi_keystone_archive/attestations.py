@@ -349,6 +349,7 @@ class Rfc3161Backend:
                  name: str = "rfc3161") -> None:
         if not callable(submit):
             raise AttestationError("rfc3161 back-end needs a callable submit")
+        algorithm = _plain_str(algorithm, "rfc3161 algorithm")
         if algorithm != "sha256":
             raise AttestationError("only sha256 imprints are supported")
         self._submit = submit
@@ -394,6 +395,7 @@ class ChainBackend:
             prepared.append(member)
         if not prepared:
             raise AttestationError("chain back-end needs at least one back-end")
+        require = _plain_str(require, "chain require")
         if require not in ("any", "all"):
             raise AttestationError("chain require must be 'any' or 'all'")
         # Labels are local: renaming a caller's instance would retroactively rename it inside
