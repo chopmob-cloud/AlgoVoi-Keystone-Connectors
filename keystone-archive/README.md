@@ -65,6 +65,52 @@ sealed entry that AV-VCS audits. Deployment guides:
 [AV-RAILS payment rails](https://docs.algovoi.co.uk/payment-rails-deployment-guide) and
 [AV-VCS](https://docs.algovoi.co.uk/vcs-deployment-guide).
 
+
+## Bubble authority context and SCITT anchoring
+
+Two optional layers sit on top of the binding, both additive and both optional:
+
+- **Bubble PQC authority context.** Supply `bubble_authority_blob`, `bubble_habitat` and
+  `bubble_epoch` together (all three or none). The context is stored on every committed record
+  and forwarded to the archive: as dedicated `bubble_*` keyword arguments if its `notarize`
+  declares them, otherwise through the `metadata` mapping under `bubble`, which the reference
+  `algovoi-doc-archive` signs with Falcon-1024 and folds into its hash chain. The record says
+  which happened in `bubble_forwarded` and `bubble_channel`. A caller can never seal a forged
+  context: `bubble`, `bubble_*` kwargs and `metadata["bubble"]` are stripped on every path.
+- **SCITT anchoring.** Supply `anchor`, a callable receiving the validated facts, returning
+  whatever should be recorded (typically a receipt). It is called after the storage binding is
+  computed and never changes the outcome: it runs off the event loop under `anchor_timeout`
+  (10s by default), and if it raises or times out, `anchor_error` is recorded beside the
+  binding and the sealed write still stands, because a transparency service is an
+  attestation path rather than a gate. Async callables are awaited. `era` and `habitat`
+  appear in the facts only when a Bubble context is bound, so the example below assumes one.
+  A synchronous anchor runs in a worker thread, which a timeout cannot kill: keep the
+  transport bounded inside the callable as well, or prefer an async anchor whose
+  cancellation actually lands.
+
+```python
+import scitt_binding as sb
+
+def anchor(facts):
+    stmt = sb.make_statement(
+        "bind", iss="keystone-archive", era=facts["era"], ts=facts["executed_at_ms"] // 1000,
+        suite_id=suite_id, habitat=facts["habitat"],
+        decision_ref=facts["decision_ref"].removeprefix("sha256:"),
+        execution_ref=facts["execution_ref"].removeprefix("sha256:"),
+        binding_ref=facts["binding_ref"].removeprefix("sha256:"),
+        action_type=facts["action_type"], outcome=facts["outcome"])
+    return sb.register(priv, stmt, key_id, transport)
+
+client = keystone_archive_client(archive, decision_ref=decision_ref,
+                                bubble_authority_blob=blob, bubble_habitat=habitat,
+                                bubble_epoch=epoch, anchor=anchor)
+```
+
+The statement contents are fixed by the Bubble binding profile
+([`BUBBLE-SCITT-BIND-PROFILE.md`](https://github.com/chopmob-cloud/algovoi-bubble/blob/main/docs/BUBBLE-SCITT-BIND-PROFILE.md)):
+kind `bind`, the three refs as bare SHA-256 hex, the keystone outcome vocabulary, and the epoch
+and habitat taken from the authority context rather than invented by the adapter.
+
 ## Install
 
 ```bash

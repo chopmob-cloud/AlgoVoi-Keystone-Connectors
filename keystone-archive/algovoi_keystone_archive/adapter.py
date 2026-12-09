@@ -43,9 +43,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
-import hmac
 import hashlib
+import hmac
 import inspect
+import math
 import time
 from collections.abc import Mapping
 from typing import Any, Callable
@@ -68,6 +69,45 @@ ACTION_TYPE = "archive:notarize"
 BIND_ACTION_TYPE = "archive:bind"
 _HEX = "0123456789abcdef"
 
+
+def _safe_exc_text(exc: BaseException) -> str:
+    # Type and message for a record, without trusting the exception's own __str__
+    # (a hostile exception can raise from __str__ and escape the error path).
+    try:
+        tail = str(exc)[:400]
+    except BaseException:
+        tail = "<unprintable>"
+    return f"{type(exc).__name__}: {tail}"
+
+
+def _plain_value(v: Any, _depth: int = 0, _budget: list | None = None) -> Any:
+    """Rebuild an anchor result as plain data, or raise TypeError.
+
+    deepcopy delegates to the object's own __deepcopy__/__reduce_ex__, so a returned
+    object can hand itself back and keep mutating the stored record. Only exact
+    containers and scalars are accepted, and they are rebuilt rather than trusted.
+    """
+    if _budget is None:
+        _budget = [10000]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise TypeError("anchor result too large")
+    if _depth > 32:
+        raise TypeError("anchor result nested too deeply")
+    if v is None or type(v) in (bool, int, float, str, bytes):
+        return v
+    if isinstance(v, dict):
+        # dict(v) copies the concrete table, so a subclass cannot hand back live state
+        out = {}
+        for k, item in dict(v).items():
+            kk = _plain_key(k)
+            if kk is None:
+                raise TypeError("anchor result has a non-string key")
+            out[kk] = _plain_value(item, _depth + 1, _budget)
+        return out
+    if isinstance(v, (list, tuple)):
+        return [_plain_value(item, _depth + 1, _budget) for item in v]
+    raise TypeError(f"{type(v).__name__} is not plain data")
 
 def _plain_key(k: Any) -> str | None:
     """Return an ordinary ``str`` for a mapping key, or ``None`` if it cannot be made one.
@@ -209,7 +249,9 @@ class KeystoneArchiveClient:
                  bubble_habitat: str | None = None,
                  bubble_epoch: int | None = None,
                  clock_ms: Callable[[], int] | None = None,
-                 on_execution: Callable[[dict], None] | None = None) -> None:
+                 on_execution: Callable[[dict], None] | None = None,
+                 anchor: Callable[[dict], Any] | None = None,
+                 anchor_timeout: float = 10.0) -> None:
         if isinstance(decision_ref, str):
             decision_ref = _plain_key(decision_ref)
         if not (isinstance(decision_ref, str) and decision_ref):
@@ -271,6 +313,19 @@ class KeystoneArchiveClient:
         self._decision_ref = decision_ref
         self._clock = clock_ms or (lambda: int(time.time() * 1000))
         self._on = on_execution
+        if anchor is not None and not callable(anchor):
+            raise KeystoneArchiveError("anchor must be callable")
+        if isinstance(anchor_timeout, bool) or not isinstance(anchor_timeout, (int, float)):
+            raise KeystoneArchiveError("anchor_timeout must be a positive number")
+        try:
+            # isfinite raises OverflowError for an int too large for a float
+            _timeout_ok = anchor_timeout > 0 and math.isfinite(anchor_timeout)
+        except (OverflowError, ValueError):
+            _timeout_ok = False
+        if not _timeout_ok:
+            raise KeystoneArchiveError("anchor_timeout must be a positive number")
+        self._anchor = anchor
+        self._anchor_timeout = float(anchor_timeout)
         self.executions: list[dict] = []
         self.execution_ref: str | None = None
 
@@ -419,11 +474,95 @@ class KeystoneArchiveClient:
             raise KeystoneArchiveError(
                 "cannot compute the storage binding for the sealed entry")
 
-        self._record(scope, "COMMITTED", ts, result, identity=(entry_id, seq, binding))
+        # Transparency anchoring (SCITT): the caller supplies the statement builder and
+        # registration; the connector hands it the same validated facts it just bound.
+        # A transparency service must never change a sealed verdict, so a failure is
+        # recorded beside the binding and the write still stands.
+        anchor_value = None
+        anchor_error = None
+        if self._anchor is not None:
+            facts = {
+                "action_type": ACTION_TYPE,
+                "decision_ref": self._decision_ref,
+                "execution_ref": commit_ref,
+                "binding_ref": binding,
+                "outcome": "COMMITTED",
+                "scope": scope,
+                "executed_at_ms": ts,
+                "doc_hash": scope,
+                "entry_id": entry_id,
+                "seq": seq,
+            }
+            if self._bubble is not None:
+                facts["bubble"] = dict(self._bubble)
+                facts["era"] = self._bubble["epoch"]
+                facts["habitat"] = self._bubble["habitat"]
+            # Registered off the loop and bounded by ONE deadline: the Transparency Service
+            # is a network peer, and a hung transport must not stall other notarizes.
+            async def _acall():
+                # Every path goes through here, so anything escaping wait_for is our own
+                # deadline rather than a TimeoutError raised inside the transport.
+                try:
+                    if inspect.iscoroutinefunction(self._anchor):
+                        _v = await self._anchor(facts)
+                    else:
+                        _v = await asyncio.to_thread(self._anchor, facts)
+                        if inspect.isawaitable(_v):
+                            _v = await _v
+                except Exception as exc:
+                    return None, _safe_exc_text(exc)
+                if _v is None:
+                    return None, None
+                try:
+                    # Off the loop and inside the deadline. Rebuilt as plain data rather
+                    # than deep-copied, because deepcopy trusts the returned object.
+                    return await asyncio.to_thread(_plain_value, _v), None
+                except Exception as exc:
+                    return None, f"anchor result not plain data: {type(exc).__name__}"
+
+            try:
+                anchor_value, anchor_error = await asyncio.wait_for(
+                    _acall(), self._anchor_timeout)
+            except asyncio.CancelledError:
+                # The entry is already sealed, so it is journaled before anything escapes.
+                # An anchor that raises CancelledError itself is a transparency failure, not
+                # a cancelled task: the write stands and the caller is not told otherwise.
+                _task = asyncio.current_task()
+                _probe = getattr(_task, "cancelling", None)
+                # Task.cancelling() is 3.11+; on 3.10 the safe default is to treat this
+                # as a real cancellation and journal before re-raising.
+                _real_cancel = True if not callable(_probe) else _probe() > 0
+                if _real_cancel:
+                    try:
+                        with contextlib.suppress(Exception):
+                            self._record(scope, "COMMITTED", ts, result,
+                                         identity=(entry_id, seq, binding),
+                                         anchor=None, anchor_error="Cancelled during anchoring")
+                    finally:
+                        raise
+                anchor_value, anchor_error = None, "CancelledError raised by the anchor"
+            except (asyncio.TimeoutError, TimeoutError):
+                anchor_value, anchor_error = None, (
+                    f"TimeoutError: anchor exceeded {self._anchor_timeout}s")
+            except Exception as exc:
+                anchor_value, anchor_error = None, _safe_exc_text(exc)
+            except BaseException:
+                # SystemExit and friends must not leave a sealed entry unjournaled.
+                try:
+                    with contextlib.suppress(Exception):
+                        self._record(scope, "COMMITTED", ts, result,
+                                     identity=(entry_id, seq, binding),
+                                     anchor=None, anchor_error="BaseException during anchoring")
+                finally:
+                    raise
+
+        self._record(scope, "COMMITTED", ts, result, identity=(entry_id, seq, binding),
+                     anchor=anchor_value, anchor_error=anchor_error)
         return result
 
     def _record(self, scope: str, outcome: str, ts: int, result: Any,
-                identity: tuple[str, int, str] | None = None) -> None:
+                identity: tuple[str, int, str] | None = None,
+                anchor: Any = None, anchor_error: str | None = None) -> None:
         ref = archive_execution_ref(decision_ref=self._decision_ref, scope=scope,
                                     outcome=outcome, executed_at_ms=ts)
         rec = {"decision_ref": self._decision_ref, "scope": scope, "action_type": ACTION_TYPE,
@@ -435,6 +574,10 @@ class KeystoneArchiveClient:
             rec["entry_id"] = _eid
             rec["seq"] = _seq
             rec["binding_ref"] = _binding
+            if anchor_error is not None:
+                rec["anchor_error"] = anchor_error
+            elif anchor is not None:
+                rec["anchor"] = anchor
             if self._bubble is not None:
                 rec["bubble"] = dict(self._bubble)  # snapshot — not a reference
                 rec["bubble_forwarded"] = self._bubble_forward
@@ -464,14 +607,20 @@ def keystone_archive_client(client: Any, *, decision_ref: str,
                             bubble_habitat: str | None = None,
                             bubble_epoch: int | None = None,
                             clock_ms: Callable[[], int] | None = None,
-                            on_execution: Callable[[dict], None] | None = None) -> KeystoneArchiveClient:
+                            on_execution: Callable[[dict], None] | None = None,
+                            anchor: Callable[[dict], Any] | None = None,
+                            anchor_timeout: float = 10.0) -> KeystoneArchiveClient:
     """Factory: wrap an async archive client, binding every notarize to ``decision_ref``.
 
     Optional Bubble context: supply ``bubble_authority_blob``, ``bubble_habitat`` and
     ``bubble_epoch`` together (all three or none) to attach a Bubble PQC authority context.
+    Supply ``anchor`` with a callable taking the bound facts and returning a SCITT
+    receipt to record beside the binding; a raising anchor is recorded as
+    ``anchor_error`` and never changes the outcome.
     """
     return KeystoneArchiveClient(client, decision_ref=decision_ref,
                                  bubble_authority_blob=bubble_authority_blob,
                                  bubble_habitat=bubble_habitat,
                                  bubble_epoch=bubble_epoch,
-                                 clock_ms=clock_ms, on_execution=on_execution)
+                                 clock_ms=clock_ms, on_execution=on_execution, anchor=anchor,
+                                 anchor_timeout=anchor_timeout)

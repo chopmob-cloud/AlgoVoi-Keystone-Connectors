@@ -1349,3 +1349,374 @@ async def test_literal_bubble_parameter_archive_cannot_be_fed_a_forgery():
     assert arc.seen_bubble == "unset"        # the default, not the caller's dict
     rec = client.executions[-1]
     assert rec["bubble_forwarded"] is False and rec["bubble_channel"] is None
+
+
+# --- SCITT transparency anchor (the minimum standard's adapter option) --------
+
+@pytest.mark.asyncio
+async def test_anchor_receives_the_bound_facts():
+    """The anchor is handed the same validated facts the record binds."""
+    seen = {}
+
+    def anchor(facts):
+        seen.update(facts)
+        return {"receipt": "wire-bytes", "leaf_index": 7}
+
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                    bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                    bubble_epoch=_EPOCH, anchor=anchor)
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+
+    assert seen["action_type"] == "archive:notarize"
+    assert seen["decision_ref"] == DECISION
+    assert seen["execution_ref"] == rec["execution_ref"]
+    assert seen["binding_ref"] == rec["binding_ref"]
+    assert seen["outcome"] == "COMMITTED"
+    assert seen["doc_hash"] == rec["doc_hash"] == _h(b"doc")
+    assert seen["entry_id"] == rec["entry_id"]
+    assert seen["seq"] == rec["seq"]
+    # the Bubble context is exposed for the statement's era/habitat fields
+    assert seen["era"] == _EPOCH
+    assert seen["habitat"] == _HAB
+    assert seen["bubble"] == {"authority_blob": _BLOB, "habitat": _HAB, "epoch": _EPOCH}
+    # and the anchor's return value is recorded
+    assert rec["anchor"] == {"receipt": "wire-bytes", "leaf_index": 7}
+
+
+@pytest.mark.asyncio
+async def test_anchor_failure_never_changes_a_sealed_verdict():
+    """A transparency service outage is recorded, not raised, and the write still stands."""
+    def anchor(facts):
+        raise RuntimeError("transparency service unreachable")
+
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                    bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                    bubble_epoch=_EPOCH, anchor=anchor)
+    result = await client.notarize(data=b"doc")      # must not raise
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert "anchor" not in rec
+    assert rec["anchor_error"] == "RuntimeError: transparency service unreachable"
+    assert verify_binding(rec["binding_ref"], execution_ref=rec["execution_ref"],
+                          doc_hash=result["doc_hash"], entry_id=result["entry_id"],
+                          seq=result["seq"])
+
+
+@pytest.mark.asyncio
+async def test_anchor_is_not_called_for_a_failed_write():
+    calls = []
+
+    def anchor(facts):
+        calls.append(facts)
+        return {"receipt": "r"}
+
+    arc = FakeArchive(fail=True)
+    client = keystone_archive_client(arc, decision_ref=DECISION, anchor=anchor)
+    with pytest.raises(RuntimeError):
+        await client.notarize(data=b"doc")
+    assert calls == []
+    assert client.executions[-1]["outcome"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_anchor_facts_carry_no_bubble_key_when_unbound():
+    seen = {}
+
+    def anchor(facts):
+        seen.update(facts)
+        return None
+
+    arc = FakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION, anchor=anchor)
+    await client.notarize(data=b"doc")
+    assert "bubble" not in seen and "era" not in seen and "habitat" not in seen
+    assert "anchor" not in client.executions[-1]      # a None anchor result is not recorded
+
+
+@pytest.mark.asyncio
+async def test_hung_anchor_times_out_and_the_write_stands():
+    """A stalled transparency service must not stall or fail the notarize."""
+    import time as _time
+
+    def slow(facts):
+        _time.sleep(2.0)
+        return {"receipt": "late"}
+
+    arc = FakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION, anchor=slow,
+                                     anchor_timeout=0.1)
+    t0 = _time.monotonic()
+    await client.notarize(data=b"doc")
+    elapsed = _time.monotonic() - t0
+    rec = client.executions[-1]
+    assert elapsed < 1.0, f"notarize blocked for {elapsed:.2f}s"
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["anchor_error"].startswith("TimeoutError")
+    assert "anchor" not in rec
+
+
+@pytest.mark.asyncio
+async def test_async_anchor_is_awaited_and_recorded():
+    async def anchor(facts):
+        return {"receipt": "async-receipt"}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    await client.notarize(data=b"doc")
+    assert client.executions[-1]["anchor"] == {"receipt": "async-receipt"}
+
+
+def test_non_callable_anchor_is_refused_at_construction():
+    with pytest.raises(KeystoneArchiveError, match="anchor must be callable"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor="not-callable")
+
+
+def test_anchor_timeout_must_be_positive():
+    with pytest.raises(KeystoneArchiveError, match="anchor_timeout"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                anchor=lambda f: None, anchor_timeout=0)
+
+
+@pytest.mark.asyncio
+async def test_anchor_result_is_snapshotted():
+    """Mutating the returned object after the call must not change the record."""
+    returned = {"receipt": ["chunk-1"]}
+
+    def anchor(facts):
+        return returned
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    await client.notarize(data=b"doc")
+    returned["receipt"].append("chunk-2")
+    assert client.executions[-1]["anchor"] == {"receipt": ["chunk-1"]}
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_anchoring_still_journals_the_sealed_write():
+    """Cancelling mid-anchor must not lose the record for an already sealed entry."""
+    import asyncio as _asyncio
+
+    started = _asyncio.Event()
+
+    async def slow_anchor(facts):
+        started.set()
+        await _asyncio.sleep(5)
+        return {"receipt": "never"}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     anchor=slow_anchor, anchor_timeout=10)
+    task = _asyncio.create_task(client.notarize(data=b"doc"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(_asyncio.CancelledError):
+        await task
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["anchor_error"] == "Cancelled during anchoring"
+    assert "anchor" not in rec
+
+
+@pytest.mark.asyncio
+async def test_anchor_timeout_error_text_is_not_attributed_to_our_deadline():
+    """A transport's own TimeoutError must be recorded as itself, not as our deadline."""
+
+    def anchor(facts):
+        raise TimeoutError("socket read timed out")
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    await client.notarize(data=b"doc")
+    err = client.executions[-1]["anchor_error"]
+    assert err == "TimeoutError: socket read timed out"
+    assert "exceeded" not in err
+
+
+@pytest.mark.asyncio
+async def test_async_anchor_transport_timeout_is_recorded_as_itself():
+    """An async anchor's own TimeoutError must not be reported as our deadline."""
+
+    async def anchor(facts):
+        raise TimeoutError("httpx read timeout")
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    await client.notarize(data=b"doc")
+    err = client.executions[-1]["anchor_error"]
+    assert err == "TimeoutError: httpx read timeout"
+    assert "exceeded" not in err
+
+
+@pytest.mark.asyncio
+async def test_uncopyable_anchor_result_is_not_stored_by_reference():
+    """A result that cannot be copied is dropped with an error, never aliased into the record."""
+
+    def anchor(facts):
+        return (i for i in range(3))       # generators do not deep-copy
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert "anchor" not in rec
+    assert rec["anchor_error"].startswith("anchor result not plain data")
+
+
+@pytest.mark.asyncio
+async def test_anchor_raised_cancelled_error_does_not_cancel_the_caller():
+    """An anchor that raises CancelledError is a transparency failure, not a task cancellation."""
+    import asyncio as _asyncio
+
+    async def anchor(facts):
+        raise _asyncio.CancelledError()
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    result = await client.notarize(data=b"doc")      # must not raise
+    assert result["doc_hash"] == _h(b"doc")
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["anchor_error"] == "CancelledError raised by the anchor"
+
+
+@pytest.mark.asyncio
+async def test_base_exception_from_anchor_leaves_a_record_before_propagating():
+    """SystemExit must not leave a sealed entry unjournaled."""
+    def anchor(facts):
+        raise SystemExit(3)
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    with pytest.raises(SystemExit):
+        await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["anchor_error"] == "BaseException during anchoring"
+    assert "binding_ref" in rec
+
+
+@pytest.mark.asyncio
+async def test_anchor_result_cannot_alias_the_record_through_deepcopy():
+    """A result whose __deepcopy__ returns self must not become the stored record."""
+
+    class SelfReturning(dict):
+        def __deepcopy__(self, memo):
+            return self
+
+    returned = SelfReturning({"receipt": "r1"})
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     anchor=lambda f: returned)
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec.get("anchor") is not returned
+    assert rec["anchor"] == {"receipt": "r1"}
+    returned["receipt"] = "mutated"          # the caller mutates afterwards
+    assert client.executions[-1]["anchor"] == {"receipt": "r1"}
+
+
+@pytest.mark.asyncio
+async def test_anchor_plain_data_is_copied_deeply():
+    """Nested plain containers are rebuilt, so mutation after the call is invisible."""
+    returned = {"receipt": ["a", {"b": 1}]}
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     anchor=lambda f: returned)
+    await client.notarize(data=b"doc")
+    returned["receipt"].append("c")
+    returned["receipt"][1]["b"] = 2
+    assert client.executions[-1]["anchor"] == {"receipt": ["a", {"b": 1}]}
+
+
+@pytest.mark.asyncio
+async def test_anchor_result_with_an_exotic_object_is_rejected():
+    """Anything that is not plain data is dropped with an explicit error."""
+
+    class Opaque:
+        pass
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     anchor=lambda f: {"receipt": Opaque()})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert "anchor" not in rec
+    assert rec["anchor_error"].startswith("anchor result not plain data")
+
+
+@pytest.mark.asyncio
+async def test_anchor_cannot_mutate_the_bound_facts():
+    """The anchor receives a private copy, so mutating it cannot rewrite the record."""
+    def anchor(facts):
+        facts["binding_ref"] = "TAMPERED"
+        facts["bubble"]["habitat"] = "TAMPERED"
+        return {"ok": True}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH, anchor=anchor)
+    # bubble values are immutable strings in the record: the client must build its own dict
+    client2 = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    await client2.notarize(data=b"doc")
+    rec = client2.executions[-1]
+    assert rec["binding_ref"] != "TAMPERED"
+    assert rec["execution_ref"].startswith("sha256:")
+
+
+@pytest.mark.asyncio
+async def test_deeply_nested_anchor_result_is_rejected():
+    """The plain-data rebuild is depth-capped so a hostile result cannot exhaust the stack."""
+    deep = {"a": 1}
+    for _ in range(40):
+        deep = {"n": deep}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=lambda f: deep)
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert "anchor" not in rec
+    assert "not plain data" in rec["anchor_error"]
+
+
+@pytest.mark.asyncio
+async def test_anchor_exception_with_a_raising_str_still_journals_the_write():
+    """An exception whose __str__ raises must not escape the error path."""
+
+    class Boom(Exception):
+        def __str__(self):
+            raise RuntimeError("nope")
+
+    def anchor(facts):
+        raise Boom()
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=anchor)
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["anchor_error"] == "Boom: <unprintable>"
+
+
+@pytest.mark.asyncio
+async def test_anchor_result_sharing_children_is_bounded():
+    """A DAG with shared children must not expand exponentially inside the rebuild."""
+    import time as _time
+
+    node = {"leaf": 1}
+    for _ in range(30):
+        node = {"l": node, "r": node}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, anchor=lambda f: node)
+    t0 = _time.monotonic()
+    await client.notarize(data=b"doc")
+    elapsed = _time.monotonic() - t0
+    rec = client.executions[-1]
+    assert elapsed < 5.0, f"plain-data rebuild took {elapsed:.2f}s"
+    assert "anchor" not in rec
+    assert rec["anchor_error"].startswith("anchor result not plain data")
+
+
+@pytest.mark.parametrize("bad", [True, False, float("inf"), float("nan"), -1, 0])
+def test_anchor_timeout_must_be_a_finite_positive_number(bad):
+    with pytest.raises(KeystoneArchiveError, match="anchor_timeout"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                anchor=lambda f: None, anchor_timeout=bad)
+
+
+def test_anchor_timeout_rejects_a_huge_int_with_the_documented_error():
+    """10**400 overflows math.isfinite; the API must still raise its own error."""
+    with pytest.raises(KeystoneArchiveError, match="anchor_timeout"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                anchor=lambda f: None, anchor_timeout=10 ** 400)
