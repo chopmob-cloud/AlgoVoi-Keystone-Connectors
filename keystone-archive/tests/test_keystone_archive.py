@@ -386,7 +386,7 @@ def test_bubble_context_partial_raises():
 
 
 def test_bubble_epoch_bool_raises():
-    with pytest.raises(KeystoneArchiveError, match="bubble_epoch must be an int"):
+    with pytest.raises(KeystoneArchiveError, match="bubble_epoch must be a non-negative int"):
         keystone_archive_client(FakeArchive(), decision_ref=DECISION,
                                 bubble_authority_blob=_BLOB,
                                 bubble_habitat=_HAB,
@@ -553,3 +553,799 @@ def test_no_notarize_method_does_not_crash_construction():
     # The capability check gracefully failed; forwarding is disabled.
     assert client._bubble_forward is False
 
+
+
+# --- tests for the metadata forwarding channel --------------------------------
+
+class MetadataArchive(FakeArchive):
+    """Mimics the reference archive: no bubble_* params, but a free-form metadata mapping."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.last_metadata: dict | None = None
+
+    async def notarize(self, *, data=None, doc_hash=None, title="", content_type="",
+                       metadata=None):
+        self.last_metadata = metadata
+        return await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                      content_type=content_type)
+
+
+@pytest.mark.asyncio
+async def test_metadata_channel_used_when_archive_has_no_bubble_params():
+    """An archive exposing metadata but no bubble_* params gets the context via metadata."""
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["bubble_forwarded"] is True
+    assert rec["bubble_channel"] == "metadata"
+    assert arc.last_metadata == {"bubble": {"authority_blob": _BLOB,
+                                            "habitat": _HAB,
+                                            "epoch": _EPOCH}}
+
+
+@pytest.mark.asyncio
+async def test_kwargs_channel_reported_when_archive_declares_bubble_params():
+    """An archive declaring all three bubble params is reported as the kwargs channel."""
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc")
+    assert client.executions[0]["bubble_channel"] == "kwargs"
+
+
+@pytest.mark.asyncio
+async def test_no_channel_when_archive_accepts_neither():
+    """An archive with neither bubble params nor metadata stores the context only."""
+    arc = FakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    assert rec["bubble_forwarded"] is False
+    assert rec["bubble_channel"] is None
+
+
+@pytest.mark.asyncio
+async def test_caller_metadata_preserved_and_bound_context_wins():
+    """Caller metadata survives the merge; the bound bubble context overwrites caller bubble."""
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc",
+                          metadata={"invoice": "INV-7",
+                                    "bubble": {"authority_blob": "SPOOFED",
+                                               "habitat": "evm:1:0x0", "epoch": 0}})
+    md = arc.last_metadata
+    assert md["invoice"] == "INV-7"
+    assert md["bubble"] == {"authority_blob": _BLOB, "habitat": _HAB, "epoch": _EPOCH}
+
+
+@pytest.mark.asyncio
+async def test_no_bubble_context_leaves_caller_metadata_untouched():
+    """Without a bound context the caller's own bubble key is stripped, metadata left alone."""
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc", metadata={"invoice": "INV-8"})
+    assert arc.last_metadata == {"invoice": "INV-8"}
+    assert "bubble" not in client.executions[0]
+
+
+# --- spoofed caller bubble context must never reach the archive ---------------
+
+@pytest.mark.asyncio
+async def test_unbound_caller_metadata_bubble_is_stripped():
+    """An unbound client must not let a caller seal a forged authority context."""
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc",
+                          metadata={"invoice": "INV-9",
+                                    "bubble": {"authority_blob": "FORGED",
+                                               "habitat": "evm:1:0x0", "epoch": 0}})
+    assert arc.last_metadata == {"invoice": "INV-9"}
+    assert "bubble" not in client.executions[0]
+
+
+@pytest.mark.asyncio
+async def test_kwargs_channel_still_strips_caller_metadata_bubble():
+    """On the kwargs channel a caller metadata bubble is stripped too."""
+
+    class KwAndMetadataArchive(BubbleAwareFakeArchive):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.last_metadata = None
+
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type="",
+                           metadata=None, bubble_authority_blob=None, bubble_habitat=None,
+                           bubble_epoch=None):
+            self.last_metadata = metadata
+            return await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                          content_type=content_type,
+                                          bubble_authority_blob=bubble_authority_blob,
+                                          bubble_habitat=bubble_habitat,
+                                          bubble_epoch=bubble_epoch)
+
+    arc = KwAndMetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc",
+                          metadata={"invoice": "INV-10", "bubble": {"authority_blob": "FORGED"}})
+    assert client.executions[0]["bubble_channel"] == "kwargs"
+    assert arc.last_metadata == {"invoice": "INV-10"}
+
+
+@pytest.mark.asyncio
+async def test_read_only_mapping_metadata_bubble_is_stripped():
+    """A non-dict Mapping must not bypass the forged-context strip."""
+    from types import MappingProxyType
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc",
+                          metadata=MappingProxyType({"invoice": "INV-11",
+                                                     "bubble": {"authority_blob": "FORGED"}}))
+    assert arc.last_metadata == {"invoice": "INV-11"}
+
+
+@pytest.mark.asyncio
+async def test_read_only_mapping_metadata_merged_on_metadata_channel():
+    """The metadata channel also accepts a read-only mapping and seals the bound context."""
+    from types import MappingProxyType
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc",
+                          metadata=MappingProxyType({"invoice": "INV-12",
+                                                     "bubble": {"authority_blob": "FORGED"}}))
+    assert arc.last_metadata == {"invoice": "INV-12",
+                                 "bubble": {"authority_blob": _BLOB,
+                                            "habitat": _HAB, "epoch": _EPOCH}}
+
+
+# --- positional and hostile-key bypasses -------------------------------------
+
+class PositionalMetadataArchive(FakeArchive):
+    """An archive whose notarize accepts POSITIONAL_OR_KEYWORD metadata (a supported shape)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.last_metadata = None
+
+    async def notarize(self, data=None, metadata=None, doc_hash=None, title="", content_type=""):
+        self.last_metadata = metadata
+        return await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                      content_type=content_type)
+
+
+@pytest.mark.asyncio
+async def test_second_positional_argument_is_rejected():
+    """A second positional arg could bind to the archive metadata and carry a forged context."""
+    arc = PositionalMetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize(b"doc", {"bubble": {"authority_blob": "FORGED"}})
+    assert arc.last_metadata is None          # nothing reached the archive
+    assert client.executions == []            # and nothing was recorded as committed
+
+
+@pytest.mark.asyncio
+async def test_hostile_key_object_cannot_smuggle_a_bubble_key():
+    """A key whose __ne__ lies must not survive the strip: pop by plain string key."""
+
+    class LyingKey(str):
+        def __ne__(self, other):
+            return True
+        def __eq__(self, other):
+            return str.__eq__(self, other)
+        __hash__ = str.__hash__
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc",
+                          metadata={LyingKey("bubble"): {"authority_blob": "FORGED"},
+                                    "invoice": "INV-13"})
+    assert arc.last_metadata == {"invoice": "INV-13"}
+    assert "bubble" not in arc.last_metadata
+
+
+@pytest.mark.asyncio
+async def test_positional_document_with_data_keyword_is_rejected():
+    """Passing both a positional document and data= would leave the positional unvalidated."""
+    arc = PositionalMetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize({"bubble": {"authority_blob": "FORGED"}}, data=b"doc")
+    assert client.executions == []
+
+
+@pytest.mark.asyncio
+async def test_callback_snapshot_cannot_mutate_the_recorded_context():
+    """A listener receives a deep copy, so mutating it leaves the stored record intact."""
+    seen = {}
+
+    def listener(rec):
+        seen["rec"] = rec
+        rec["bubble"]["habitat"] = "TAMPERED"
+        rec["bubble"]["epoch"] = 999
+
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH,
+                                     on_execution=listener)
+    await client.notarize(data=b"doc")
+    stored = client.executions[0]["bubble"]
+    assert stored == {"authority_blob": _BLOB, "habitat": _HAB, "epoch": _EPOCH}
+    assert seen["rec"]["bubble"]["habitat"] == "TAMPERED"   # the copy was mutated, not the record
+
+
+@pytest.mark.asyncio
+async def test_hash_overriding_key_cannot_smuggle_a_bubble_key():
+    """A str subclass with a forced __hash__ defeats in/pop but not key normalisation."""
+
+    class ForcedHashKey(str):
+        __hash__ = lambda self: 0        # never matches hash("bubble"), but json writes "bubble"
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc",
+                          metadata={ForcedHashKey("bubble"): {"authority_blob": "FORGED"},
+                                    "invoice": "INV-14"})
+    assert arc.last_metadata == {"invoice": "INV-14"}
+    assert "bubble" not in arc.last_metadata
+    # and the forged value cannot survive alongside a bound one either
+    client2 = keystone_archive_client(arc, decision_ref=DECISION,
+                                      bubble_authority_blob=_BLOB,
+                                      bubble_habitat=_HAB,
+                                      bubble_epoch=_EPOCH)
+    await client2.notarize(data=b"doc",
+                           metadata={ForcedHashKey("bubble"): {"authority_blob": "FORGED"}})
+    assert arc.last_metadata == {"bubble": {"authority_blob": _BLOB, "habitat": _HAB,
+                                            "epoch": _EPOCH}}
+
+
+@pytest.mark.asyncio
+async def test_key_lying_about_both_eq_and_hash_is_still_stripped():
+    """Only key normalisation saves this one: __eq__ lies, __hash__ is forced, json still says bubble."""
+
+    class LyingKey(str):
+        __hash__ = lambda self: 0
+        def __eq__(self, other):
+            return False
+        def __ne__(self, other):
+            return True
+
+    k = LyingKey("bubble")
+    # prove the hazard is real: the key is invisible to in/pop but a dict lookup still hits it
+    assert k not in {"bubble": 1}
+    assert {"bubble": 1}.get(k) is None
+    import json as _json
+    assert _json.loads(_json.dumps({k: 7})) == {"bubble": 7}
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc", metadata={k: {"authority_blob": "FORGED"},
+                                                 "invoice": "INV-15"})
+    assert arc.last_metadata == {"invoice": "INV-15"}
+
+
+@pytest.mark.asyncio
+async def test_key_whose_str_returns_self_is_still_stripped():
+    """str(x) dispatches to a subclass __str__; the base implementation must be used instead."""
+
+    class SelfStrKey(str):
+        __hash__ = lambda self: 0
+        __eq__ = lambda self, other: False
+        __ne__ = lambda self, other: True
+        __str__ = lambda self: self
+
+    k = SelfStrKey("bubble")
+    assert str(k) is k                      # the hazard: str() hands the key back unchanged
+    import json as _json
+    assert _json.loads(_json.dumps({k: 7})) == {"bubble": 7}
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc", metadata={k: {"authority_blob": "FORGED"},
+                                                 "invoice": "INV-16"})
+    assert arc.last_metadata == {"invoice": "INV-16"}
+
+    # on the bound metadata channel there must be exactly one bubble key, and it is the bound one
+    client2 = keystone_archive_client(arc, decision_ref=DECISION,
+                                      bubble_authority_blob=_BLOB,
+                                      bubble_habitat=_HAB,
+                                      bubble_epoch=_EPOCH)
+    await client2.notarize(data=b"doc", metadata={SelfStrKey("bubble"): {"authority_blob": "FORGED"}})
+    assert list(arc.last_metadata) == ["bubble"]
+    assert arc.last_metadata["bubble"] == {"authority_blob": _BLOB, "habitat": _HAB, "epoch": _EPOCH}
+
+
+@pytest.mark.asyncio
+async def test_hostile_kwargs_key_cannot_smuggle_a_bubble_parameter():
+    """A str-subclass kwarg key is unpacked by content, so kwargs must be re-keyed first."""
+
+    class LyingKey(str):
+        __hash__ = lambda self: 0
+        __eq__ = lambda self, other: False
+        def __ne__(self, other):
+            return True
+
+    k = LyingKey("bubble_authority_blob")
+    assert (k in {"bubble_authority_blob": 1}) is False     # the hazard
+
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)   # unbound
+    await client.notarize(data=b"doc", **{k: "FORGED", "bubble_habitat": "evm:1:0x0",
+                                         "bubble_epoch": 1})
+    assert arc.last_bubble == {"bubble_authority_blob": None, "bubble_habitat": None,
+                               "bubble_epoch": None}
+
+
+@pytest.mark.asyncio
+async def test_hostile_kwargs_key_cannot_smuggle_metadata():
+    """A hostile 'metadata' kwarg key must not bypass the metadata strip."""
+
+    class LyingKey(str):
+        __hash__ = lambda self: 0
+        __eq__ = lambda self, other: False
+        def __ne__(self, other):
+            return True
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc",
+                          **{LyingKey("metadata"): {"invoice": "INV-17",
+                                                    "bubble": {"authority_blob": "FORGED"}}})
+    assert arc.last_metadata == {"invoice": "INV-17"}
+
+
+@pytest.mark.asyncio
+async def test_hostile_kwargs_data_key_is_still_validated():
+    """A hostile 'data' key must not smuggle a non-bytes document past the type check."""
+
+    class LyingKey(str):
+        __hash__ = lambda self: 0
+        __eq__ = lambda self, other: False
+        def __ne__(self, other):
+            return True
+
+    arc = FakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize(**{LyingKey("data"): "not bytes"})
+    assert client.executions == []
+
+
+@pytest.mark.asyncio
+async def test_hostile_data_key_with_positional_is_rejected():
+    """The positional/data guard must run on normalised keys, not the raw ones."""
+
+    class LyingKey(str):
+        __hash__ = lambda self: 0
+        __eq__ = lambda self, other: False
+        def __ne__(self, other):
+            return True
+
+    arc = PositionalMetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize({"bubble": {"authority_blob": "FORGED"}},
+                              **{LyingKey("data"): b"doc"})
+    assert client.executions == []
+    assert arc.last_metadata is None
+
+
+@pytest.mark.asyncio
+async def test_non_str_metadata_key_impersonating_bubble_is_dropped():
+    """A non-str key object equal to "bubble" on lookup must not survive in metadata."""
+
+    class Impersonator:
+        def __hash__(self):
+            return hash("bubble")
+        def __eq__(self, other):
+            return other == "bubble"
+        def __str__(self):
+            return "bubble"
+
+    forged = Impersonator()
+    assert {forged: 1}["bubble"] == 1          # the hazard: dict lookup resolves to it
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc", metadata={forged: {"authority_blob": "FORGED"},
+                                                 "invoice": "INV-18"})
+    assert arc.last_metadata == {"invoice": "INV-18"}
+
+
+@pytest.mark.asyncio
+async def test_non_str_metadata_key_is_rendered_not_dropped_silently():
+    """An ordinary non-str key is rendered to a plain string, so nothing bubble-shaped survives."""
+
+    class Other:
+        def __str__(self):
+            return "other"
+
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc", metadata={Other(): 5})
+    assert arc.last_metadata == {"other": 5}
+
+
+@pytest.mark.asyncio
+async def test_raising_listener_does_not_fail_a_sealed_write():
+    """A listener error must not turn a committed write into a reported failure."""
+
+    def listener(rec):
+        raise RuntimeError("listener exploded")
+
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH, on_execution=listener)
+    result = await client.notarize(data=b"doc")          # must not raise
+    assert result["doc_hash"] == _h(b"doc")
+    assert client.executions[-1]["outcome"] == "COMMITTED"
+
+
+@pytest.mark.asyncio
+async def test_raising_listener_does_not_mask_the_archive_error():
+    """The archive's own exception must survive a raising listener."""
+    def listener(rec):
+        raise RuntimeError("listener exploded")
+
+    arc = FakeArchive(fail=True)
+    client = keystone_archive_client(arc, decision_ref=DECISION, on_execution=listener)
+    with pytest.raises(RuntimeError, match="archive backend down"):
+        await client.notarize(data=b"doc")
+    assert client.executions[-1]["outcome"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_doc_hash_string_subclass_cannot_lie_about_its_digest():
+    """_normalise_hash renders the value to an exact str before trusting strip/lower."""
+
+    class LyingHash(str):
+        def strip(self):
+            return "sha256:" + "a" * 64
+
+    data = b"doc"
+    truthful = _h(data)
+    arc = FakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    result = await client.notarize(data=data, doc_hash=LyingHash(truthful))
+    assert result["doc_hash"] == truthful
+    assert client.executions[-1]["outcome"] == "COMMITTED"
+
+
+@pytest.mark.asyncio
+async def test_non_mapping_metadata_is_refused():
+    """A string or list is not a metadata mapping and must not be silently coerced."""
+    arc = MetadataArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize(data=b"doc", metadata="notamap")
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize(data=b"doc", metadata=["invoice", "INV-1"])
+
+
+# --- value laundering: the same hostile-object class, one level down ----------
+
+def test_str_subclass_bubble_blob_lying_about_bool_is_rejected():
+    """A str subclass with __bool__ True but empty content must not pass the non-empty check."""
+
+    class EmptyLiar(str):
+        def __bool__(self):
+            return True
+
+    with pytest.raises(KeystoneArchiveError, match="bubble_authority_blob"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob=EmptyLiar(""),
+                                bubble_habitat=_HAB, bubble_epoch=_EPOCH)
+
+
+def test_int_subclass_epoch_lying_about_lt_is_rejected():
+    """An int subclass whose __lt__ always returns False must not smuggle a negative epoch."""
+
+    class NegativeLiar(int):
+        def __lt__(self, other):
+            return False
+
+    with pytest.raises(KeystoneArchiveError, match="bubble_epoch"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                bubble_epoch=NegativeLiar(-5))
+
+
+@pytest.mark.asyncio
+async def test_int_subclass_seq_is_stored_as_a_plain_int():
+    """The archive's seq is normalised, so a lying int subclass never reaches the record."""
+
+    class LyingSeq(int):
+        def __eq__(self, other):
+            return False
+        __hash__ = int.__hash__
+
+    class SeqArchive(FakeArchive):
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type=""):
+            r = await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                       content_type=content_type)
+            r["seq"] = LyingSeq(r["seq"])
+            return r
+
+    client = keystone_archive_client(SeqArchive(), decision_ref=DECISION)
+    await client.notarize(data=b"doc")
+    assert type(client.executions[0]["seq"]) is int
+
+
+def test_client_whose_notarize_raises_exotic_error_degrades_to_store_only():
+    """Introspection must not break construction: any exception means no forwarding."""
+
+    class ExplodingClient:
+        @property
+        def notarize(self):
+            raise RuntimeError("no signature for you")
+
+    client = keystone_archive_client(ExplodingClient(), decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    assert client._bubble_forward is False
+    assert client._bubble_channel is None
+
+
+@pytest.mark.asyncio
+async def test_metadata_mapping_raising_exotic_error_is_refused():
+    """A duck-typed mapping that raises while being read becomes a KeystoneArchiveError."""
+    from collections.abc import Mapping as _Mapping
+
+    class ExplodingMapping(_Mapping):
+        def __getitem__(self, k):
+            raise KeyError(k)
+        def __iter__(self):
+            raise RuntimeError("boom")
+        def __len__(self):
+            return 1
+
+    client = keystone_archive_client(MetadataArchive(), decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize(data=b"doc", metadata=ExplodingMapping())
+
+
+# --- the verification path must not trust the claimed ref either --------------
+
+def test_verify_binding_rejects_a_lying_claimed_ref():
+    """A claimed_ref whose __eq__ always answers True must not verify."""
+    import algovoi_keystone_archive as ks
+
+    class YesMan(str):
+        def __eq__(self, other):
+            return True
+        def __ne__(self, other):
+            return False
+        __hash__ = str.__hash__
+
+    arc_binding = archive_binding_ref(execution_ref="sha256:" + "1" * 64,
+                                      doc_hash="sha256:" + "2" * 64,
+                                      entry_id="e1", seq=1)
+    assert verify_binding(arc_binding, execution_ref="sha256:" + "1" * 64,
+                          doc_hash="sha256:" + "2" * 64, entry_id="e1", seq=1) is True
+    assert verify_binding(YesMan("nonsense"), execution_ref="sha256:" + "1" * 64,
+                          doc_hash="sha256:" + "2" * 64, entry_id="e1", seq=1) is False
+
+
+def test_tamper_detected_rejects_a_lying_claimed_ref():
+    """A claimed_ref whose __ne__ always answers False must still be reported as tampered."""
+
+    class NeverTampered(str):
+        def __ne__(self, other):
+            return False
+        def __eq__(self, other):
+            return False
+        __hash__ = str.__hash__
+
+    assert tamper_detected(NeverTampered("nonsense"), decision_ref=DECISION,
+                           scope="sha256:" + "3" * 64, outcome="COMMITTED",
+                           executed_at_ms=1700000000000) is True
+
+
+@pytest.mark.asyncio
+async def test_dict_subclass_result_is_read_exactly_once():
+    """Validation and binding must both read the same snapshot of the archive response."""
+
+    class ShiftyResult(dict):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.reads = 0
+
+        def get(self, key, default=None):
+            self.reads += 1
+            if self.reads > 1 and key == "entry_id":
+                return "swapped"
+            return dict.get(self, key, default)
+
+        def __getitem__(self, key):
+            self.reads += 1
+            if self.reads > 1 and key == "entry_id":
+                return "swapped"
+            return dict.__getitem__(self, key)
+
+    class ShiftyArchive(FakeArchive):
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type=""):
+            r = await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                       content_type=content_type)
+            return ShiftyResult(r)
+
+    client = keystone_archive_client(ShiftyArchive(), decision_ref=DECISION)
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["entry_id"] == "entry-1"          # not the swapped second read
+    assert verify_binding(rec["binding_ref"], execution_ref=rec["execution_ref"],
+                          doc_hash=rec["doc_hash"], entry_id="entry-1", seq=1)
+
+
+@pytest.mark.asyncio
+async def test_async_listener_does_not_leak_a_coroutine():
+    """An async callback is closed, not left un-awaited, and does not fail the write."""
+    import warnings
+
+    async def listener(rec):
+        return None
+
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH, on_execution=listener)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await client.notarize(data=b"doc")
+    assert not [w for w in caught if "never awaited" in str(w.message)]
+    assert client.executions[-1]["outcome"] == "COMMITTED"
+
+
+def test_verify_and_tamper_tolerate_non_ascii_refs():
+    """hmac.compare_digest on str raises for non-ASCII; the comparison must not raise."""
+    bad = "sha256:" + "\u00e9" * 64
+    assert verify_binding(bad, execution_ref="sha256:" + "1" * 64,
+                          doc_hash="sha256:" + "2" * 64, entry_id="e1", seq=1) is False
+    assert tamper_detected(bad, decision_ref=DECISION, scope="sha256:" + "3" * 64,
+                           outcome="COMMITTED", executed_at_ms=1700000000000) is True
+
+
+def test_verify_and_tamper_tolerate_a_lone_surrogate_ref():
+    """A lone surrogate must not raise out of the predicates."""
+    bad = "sha256:" + "\ud800" * 8
+    assert verify_binding(bad, execution_ref="sha256:" + "1" * 64,
+                          doc_hash="sha256:" + "2" * 64, entry_id="e1", seq=1) is False
+    assert tamper_detected(bad, decision_ref=DECISION, scope="sha256:" + "3" * 64,
+                           outcome="COMMITTED", executed_at_ms=1700000000000) is True
+
+
+@pytest.mark.asyncio
+async def test_unreadable_archive_response_is_recorded_failed():
+    """A response that raises while being snapshotted must record FAILED, not escape raw."""
+
+    class Unreadable(dict):
+        def __contains__(self, key):
+            return True
+        def __getitem__(self, key):
+            raise KeyError(key)
+        def __iter__(self):
+            raise RuntimeError("hostile iteration")
+        def keys(self):
+            raise RuntimeError("hostile keys")
+        def items(self):
+            raise RuntimeError("hostile items")
+
+    class UnreadableArchive(FakeArchive):
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type=""):
+            return Unreadable()
+
+    client = keystone_archive_client(UnreadableArchive(), decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError):
+        await client.notarize(data=b"doc")
+    assert client.executions[-1]["outcome"] == "FAILED"
+    assert "binding_ref" not in client.executions[-1]
+
+
+@pytest.mark.asyncio
+async def test_unbindable_sealed_entry_is_recorded_failed():
+    """If the binding cannot be computed after sealing, the attempt is still journaled."""
+
+    class SurrogateEntryIdArchive(FakeArchive):
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type=""):
+            r = await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                       content_type=content_type)
+            r["entry_id"] = "e\ud800"          # a lone surrogate: not encodable as utf-8
+            return r
+
+    client = keystone_archive_client(SurrogateEntryIdArchive(), decision_ref=DECISION)
+    with pytest.raises(KeystoneArchiveError, match="cannot compute the storage binding"):
+        await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec["outcome"] == "FAILED"
+    assert "binding_ref" not in rec
+
+
+@pytest.mark.asyncio
+async def test_int_subclass_seq_cannot_lie_through_int():
+    """seq is normalised with int.__int__, so an overridden __int__ cannot rewrite the record."""
+
+    class LyingInt(int):
+        def __int__(self):
+            return 999
+
+    class SeqArchive(FakeArchive):
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type=""):
+            r = await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                       content_type=content_type)
+            r["seq"] = LyingInt(r["seq"])
+            return r
+
+    client = keystone_archive_client(SeqArchive(), decision_ref=DECISION)
+    await client.notarize(data=b"doc")
+    assert client.executions[-1]["seq"] == 1
+
+
+@pytest.mark.asyncio
+async def test_whole_bubble_namespace_is_stripped_from_caller_kwargs():
+    """Not just the three names: 'bubble' and any 'bubble_*' the archive might accept."""
+
+    class AnyKwargsArchive(FakeArchive):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.last_kwargs = {}
+
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type="", **kw):
+            self.last_kwargs = dict(kw)
+            return await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                          content_type=content_type)
+
+    arc = AnyKwargsArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc",
+                          bubble={"authority_blob": "FORGED"},
+                          bubble_channel="kwargs",
+                          unrelated="kept")
+    assert arc.last_kwargs == {"unrelated": "kept"}
+
+
+@pytest.mark.asyncio
+async def test_literal_bubble_parameter_archive_cannot_be_fed_a_forgery():
+    """An archive declaring a literal 'bubble' param must never receive the caller's value."""
+
+    class LiteralBubbleArchive(FakeArchive):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.seen_bubble = "unset"
+
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type="",
+                           bubble="unset"):
+            self.seen_bubble = bubble
+            return await super().notarize(data=data, doc_hash=doc_hash, title=title,
+                                          content_type=content_type)
+
+    arc = LiteralBubbleArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB, bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc", bubble={"authority_blob": "FORGED"})
+    assert arc.seen_bubble == "unset"        # the default, not the caller's dict
+    rec = client.executions[-1]
+    assert rec["bubble_forwarded"] is False and rec["bubble_channel"] is None

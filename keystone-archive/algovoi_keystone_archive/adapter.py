@@ -28,8 +28,12 @@ Bubble context passthrough
 --------------------------
 An optional Bubble PQC authority context (``bubble_authority_blob``, ``bubble_habitat``,
 ``bubble_epoch``) can be supplied at construction time. When set, it is stored in every ``COMMITTED`` execution record under the
-key ``"bubble"`` and forwarded to the archive's ``notarize`` call as keyword arguments when the
-archive declares all three params or ``**kwargs`` (``bubble_forwarded`` in the record reflects this). The three fields are all-or-nothing: supplying any subset raises
+key ``"bubble"`` and forwarded to the archive's ``notarize`` call. Two channels exist, chosen from
+the archive signature at construction time: dedicated ``bubble_*`` keyword arguments when it
+declares all three (or ``**kwargs``), otherwise the free-form ``metadata`` mapping under the
+``"bubble"`` key, which the reference ``algovoi-doc-archive`` folds into its Falcon-1024-signed,
+hash-chained receipt so the context is sealed evidence rather than a bare note. The record carries
+``bubble_forwarded`` and ``bubble_channel`` stating what actually happened. The three fields are all-or-nothing: supplying any subset raises
 ``KeystoneArchiveError`` at construction time. This connector carries the context opaquely; it does
 not verify the authority seal -- that is the caller's responsibility. Failed or unbound records never
 receive a ``"bubble"`` key.
@@ -37,9 +41,13 @@ receive a ``"bubble"`` key.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
+import hmac
 import hashlib
 import inspect
 import time
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from algovoi_execution_ref import EXECUTION_OUTCOMES, execution_ref
@@ -61,6 +69,24 @@ BIND_ACTION_TYPE = "archive:bind"
 _HEX = "0123456789abcdef"
 
 
+def _plain_key(k: Any) -> str | None:
+    """Return an ordinary ``str`` for a mapping key, or ``None`` if it cannot be made one.
+
+    Never trusts the key object: a ``str`` subclass may override ``__str__`` to return
+    itself and ``__eq__``/``__hash__`` to lie, so the base implementation is used, and
+    anything still not an exact ``str`` is round-tripped through utf-8.
+    """
+    try:
+        s = str.__str__(k) if isinstance(k, str) else str(k)
+    except Exception:
+        return None
+    if type(s) is not str:
+        try:
+            s = s.encode("utf-8", "surrogatepass").decode("utf-8", "surrogatepass")
+        except Exception:
+            return None
+    return s if type(s) is str else None
+
 class KeystoneArchiveError(ValueError):
     """Raised on invalid binding inputs or an archive response that cannot be bound."""
 
@@ -70,8 +96,15 @@ def _content_hash(data: bytes) -> str:
 
 
 def _normalise_hash(h: Any) -> str:
-    """Canonical ``sha256:<64 hex>``; reject anything that is not a SHA-256 digest."""
+    """Canonical ``sha256:<64 hex>``; reject anything that is not a SHA-256 digest.
+
+    A ``str`` subclass can override ``strip``/``lower``/``startswith`` and report one
+    digest while carrying another, so the value is rendered to an exact ``str`` first.
+    """
     if not isinstance(h, str):
+        raise KeystoneArchiveError("doc_hash must be a string")
+    h = _plain_key(h)
+    if h is None:
         raise KeystoneArchiveError("doc_hash must be a string")
     low = h.strip().lower()
     hexpart = low[7:] if low.startswith("sha256:") else low
@@ -116,8 +149,17 @@ def verify_binding(claimed_ref: str, *, execution_ref: str, doc_hash: str,
     preimage and an ``outcome == COMMITTED`` check to verify a whole record.
     """
     try:
-        return archive_binding_ref(execution_ref=execution_ref, doc_hash=doc_hash,
-                                   entry_id=entry_id, seq=seq) == claimed_ref
+        computed = archive_binding_ref(execution_ref=execution_ref, doc_hash=doc_hash,
+                                      entry_id=entry_id, seq=seq)
+    except Exception:
+        return False
+    # A str subclass can answer __eq__ for itself; compare plain strings in constant time.
+    claimed = _plain_key(claimed_ref) if isinstance(claimed_ref, str) else None
+    if claimed is None:
+        return False
+    try:
+        return hmac.compare_digest(computed.encode("utf-8", "surrogatepass"),
+                                  claimed.encode("utf-8", "surrogatepass"))
     except Exception:
         return False
 
@@ -126,8 +168,17 @@ def tamper_detected(claimed_ref: str, *, decision_ref: str, scope: str, outcome:
                     executed_at_ms: int) -> bool:
     """True when the claimed execution_ref does NOT recompute from the public preimage."""
     try:
-        return archive_execution_ref(decision_ref=decision_ref, scope=scope, outcome=outcome,
-                                     executed_at_ms=executed_at_ms) != claimed_ref
+        computed = archive_execution_ref(decision_ref=decision_ref, scope=scope,
+                                      outcome=outcome, executed_at_ms=executed_at_ms)
+    except Exception:
+        return True
+    # A str subclass can answer __ne__ for itself; compare plain strings.
+    claimed = _plain_key(claimed_ref) if isinstance(claimed_ref, str) else None
+    if claimed is None:
+        return True
+    try:
+        return not hmac.compare_digest(computed.encode("utf-8", "surrogatepass"),
+                                      claimed.encode("utf-8", "surrogatepass"))
     except Exception:
         return True
 
@@ -145,9 +196,12 @@ class KeystoneArchiveClient:
     -----------------------
     Supply ``bubble_authority_blob``, ``bubble_habitat`` and ``bubble_epoch`` together (all three
     or none) to attach a Bubble PQC authority context to this decision. When set, every
-    ``COMMITTED`` record gains a ``"bubble"`` key carrying all three fields, and the context is stored in the record and forwarded to the archive's ``notarize`` as
-    keyword arguments only when the archive declares all three bubble params or ``**kwargs``
-    (``bubble_forwarded`` in the record reflects the actual state). Failed records never carry a ``"bubble"`` key.
+    ``COMMITTED`` record gains a ``"bubble"`` key carrying all three fields. The context is
+    forwarded to the archive's ``notarize`` on one of two channels, chosen from that method's
+    signature: dedicated ``bubble_*`` keyword arguments when it declares all three (or
+    ``**kwargs``), otherwise the free-form ``metadata`` mapping under ``"bubble"`` -- which the
+    reference ``algovoi-doc-archive`` signs and hash-chains. ``bubble_forwarded`` and
+    ``bubble_channel`` in the record state which happened. Failed records never carry a ``"bubble"`` key.
     """
 
     def __init__(self, client: Any, *, decision_ref: str,
@@ -156,6 +210,8 @@ class KeystoneArchiveClient:
                  bubble_epoch: int | None = None,
                  clock_ms: Callable[[], int] | None = None,
                  on_execution: Callable[[dict], None] | None = None) -> None:
+        if isinstance(decision_ref, str):
+            decision_ref = _plain_key(decision_ref)
         if not (isinstance(decision_ref, str) and decision_ref):
             raise KeystoneArchiveError("decision_ref must be a non-empty string")
         # Bubble context: all-or-nothing — supplying any subset is refused.
@@ -165,15 +221,20 @@ class KeystoneArchiveClient:
                 "bubble context requires all three fields: "
                 "bubble_authority_blob, bubble_habitat, bubble_epoch")
         if _none == 0:
+            # Same laundering as every other input: a str subclass can lie about
+            # __bool__/__str__, and an int subclass about __lt__, so the values are
+            # rendered to exact types before the checks and before they are stored.
+            if isinstance(bubble_authority_blob, str):
+                bubble_authority_blob = _plain_key(bubble_authority_blob)
+            if isinstance(bubble_habitat, str):
+                bubble_habitat = _plain_key(bubble_habitat)
             if not (isinstance(bubble_authority_blob, str) and bubble_authority_blob):
                 raise KeystoneArchiveError(
                     "bubble_authority_blob must be a non-empty string")
             if not (isinstance(bubble_habitat, str) and bubble_habitat):
                 raise KeystoneArchiveError("bubble_habitat must be a non-empty string")
-            if not isinstance(bubble_epoch, int) or isinstance(bubble_epoch, bool):
-                raise KeystoneArchiveError("bubble_epoch must be an int")
-            if bubble_epoch < 0:
-                raise KeystoneArchiveError("bubble_epoch must be non-negative")
+            if type(bubble_epoch) is not int or bubble_epoch < 0:
+                raise KeystoneArchiveError("bubble_epoch must be a non-negative int")
             self._bubble: dict | None = {
                 "authority_blob": bubble_authority_blob,
                 "habitat": bubble_habitat,
@@ -191,11 +252,20 @@ class KeystoneArchiveClient:
                 _kw_params = {n for n, p in sig.parameters.items()
                     if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
                                   inspect.Parameter.KEYWORD_ONLY)}
-                self._bubble_forward: bool = _has_var_kw or _BUBBLE_KW.issubset(_kw_params)
-            except (ValueError, TypeError, AttributeError):
-                self._bubble_forward = False
+                if _has_var_kw or _BUBBLE_KW.issubset(_kw_params):
+                    self._bubble_channel = "kwargs"
+                elif "metadata" in _kw_params:
+                    # The reference archive exposes no bubble_* params but does take a free-form
+                    # metadata mapping, which it folds into the signed, hash-chained receipt.
+                    self._bubble_channel = "metadata"
+                else:
+                    self._bubble_channel = None
+            except Exception:      # an exotic client must degrade to store-only, not break construction
+                self._bubble_channel = None
+            self._bubble_forward = self._bubble_channel is not None
         else:
             self._bubble = None
+            self._bubble_channel = None
             self._bubble_forward = False
         self._c = client
         self._decision_ref = decision_ref
@@ -205,6 +275,28 @@ class KeystoneArchiveClient:
         self.execution_ref: str | None = None
 
     async def notarize(self, *args: Any, **kwargs: Any) -> Any:
+        # Rebuild kwargs with ordinary string keys BEFORE any test that reads them. A str
+        # subclass may be unpacked through **, and if it lies about __eq__/__hash__ then `in`,
+        # `get` and `pop` miss it here while the archive still binds it by its true content --
+        # so a forged "data", "metadata" or "bubble_*" key would sail past every guard below.
+        _kw_clean: dict[str, Any] = {}
+        for _k, _v in kwargs.items():
+            _nk = _plain_key(_k)
+            if _nk is None:
+                continue
+            _kw_clean[_nk] = _v
+        kwargs = _kw_clean
+        if len(args) > 1:
+            # A second positional argument could bind to the archive's own metadata or
+            # bubble_* parameter, carrying a caller-supplied authority context past the strips.
+            raise KeystoneArchiveError(
+                "notarize accepts at most one positional argument (the document data); "
+                "pass title, content_type and metadata by keyword")
+        if args and "data" in kwargs:
+            # Supplying both leaves the positional forwarded verbatim: it would never be
+            # type-checked, scoped or snapshotted, so it could carry a forged context.
+            raise KeystoneArchiveError(
+                "pass the document either positionally or as data=, not both")
         data = kwargs.get("data")
         if data is None and args:
             data = args[0]
@@ -230,19 +322,54 @@ class KeystoneArchiveClient:
 
         ts = int(self._clock())
         # Validate the complete evidence preimage before any side effect.
-        archive_execution_ref(decision_ref=self._decision_ref, scope=scope,
-                              outcome="COMMITTED", executed_at_ms=ts)
+        commit_ref = archive_execution_ref(decision_ref=self._decision_ref, scope=scope,
+                                       outcome="COMMITTED", executed_at_ms=ts)
 
         # Forward bubble context to the archive as keyword arguments.  The archive may store
         # these alongside the sealed evidence or ignore them — this connector only carries them.
         # Strip any caller-supplied bubble_* kwargs: the bound context is the only valid
         # source, and an unbound client must not silently pass caller-supplied bubble data.
-        for _bk in ("bubble_authority_blob", "bubble_habitat", "bubble_epoch"):
+        # Strip the whole reserved namespace, not just the three names: on the kwargs
+        # channel an archive may accept any keyword, and a caller-supplied "bubble" or
+        # "bubble_<anything>" would otherwise be sealed beside the bound context.
+        for _bk in [k for k in kwargs
+                    if k == "bubble" or k.startswith("bubble_")]:
             kwargs.pop(_bk, None)
+        # A caller-supplied metadata["bubble"] is stripped on every path, not just the metadata
+        # channel: the reference archive signs whatever metadata it is given, so a forged
+        # authority context left in place would be sealed and chained as if the connector bound it.
+        _md_in = kwargs.get("metadata")
+        if _md_in is not None and not isinstance(_md_in, Mapping):
+            raise KeystoneArchiveError("metadata must be a mapping")
+        if _md_in is not None:
+            # Rebuild the mapping with ordinary string keys. Matching on the key object's own
+            # __eq__/__hash__ is not enough: a str subclass can carry a lying __ne__ or a forced
+            # __hash__, so in/pop miss it while json.dumps still writes the plain string
+            # "bubble" into the signed receipt. Normalising each key closes both holes.
+            try:
+                _items = list(dict(_md_in).items())
+            except Exception as exc:
+                raise KeystoneArchiveError("metadata must be a mapping") from exc
+            _md_clean = {}
+            for _k, _v in _items:
+                _norm = _plain_key(_k)
+                if _norm is None or _norm == "bubble":
+                    # A non-str key object can compare equal to "bubble" on lookup, so every
+                    # key is rendered to a plain string first; unmappable keys are dropped.
+                    continue
+                _md_clean[_norm] = _v
+            kwargs["metadata"] = _md_clean
         if self._bubble is not None and self._bubble_forward:
-            kwargs["bubble_authority_blob"] = self._bubble["authority_blob"]
-            kwargs["bubble_habitat"] = self._bubble["habitat"]
-            kwargs["bubble_epoch"] = self._bubble["epoch"]
+            if self._bubble_channel == "kwargs":
+                kwargs["bubble_authority_blob"] = self._bubble["authority_blob"]
+                kwargs["bubble_habitat"] = self._bubble["habitat"]
+                kwargs["bubble_epoch"] = self._bubble["epoch"]
+            else:
+                # metadata channel: the bound context is merged into the (already sanitised)
+                # caller metadata, so the bound authority is the only bubble that can be sealed.
+                _md = dict(kwargs.get("metadata") or {})
+                _md["bubble"] = dict(self._bubble)
+                kwargs["metadata"] = _md
 
         fn = getattr(self._c, "notarize")
         try:
@@ -255,9 +382,16 @@ class KeystoneArchiveClient:
             raise
 
         # The archive must attest the EXACT document we scoped, with a usable entry identity.
-        if not isinstance(result, dict) or "doc_hash" not in result:
-            self._record(scope, "FAILED", ts, result)
+        # Snapshot exactly once and BEFORE any test: a dict subclass can answer
+        # __contains__, __getitem__ and iteration differently on each read, or raise.
+        try:
+            snapshot = dict(result) if isinstance(result, dict) else None
+        except Exception:
+            snapshot = None
+        if snapshot is None or "doc_hash" not in snapshot:
+            self._record(scope, "FAILED", ts, None)
             raise KeystoneArchiveError("archive response carried no doc_hash; cannot bind the document")
+        result = snapshot
         try:
             attested = _normalise_hash(result["doc_hash"])
         except KeystoneArchiveError:
@@ -268,34 +402,55 @@ class KeystoneArchiveClient:
             raise KeystoneArchiveError(
                 "archive doc_hash does not match the scoped document; refusing to bind")
         entry_id, seq = result.get("entry_id"), result.get("seq")
+        if isinstance(entry_id, str):
+            entry_id = _plain_key(entry_id)
         if not (isinstance(entry_id, str) and entry_id
                 and isinstance(seq, int) and not isinstance(seq, bool)):
             self._record(scope, "FAILED", ts, result)
             raise KeystoneArchiveError("archive response carried no valid entry_id/seq; cannot bind")
+        seq = int.__int__(seq)          # base implementation: no __int__ override
+        # Compute the storage binding BEFORE journaling. The entry is already sealed, so
+        # a failure here must still leave a FAILED record rather than escape unjournaled.
+        try:
+            binding = archive_binding_ref(execution_ref=commit_ref, doc_hash=scope,
+                                          entry_id=entry_id, seq=seq)
+        except Exception:
+            self._record(scope, "FAILED", ts, None)
+            raise KeystoneArchiveError(
+                "cannot compute the storage binding for the sealed entry")
 
-        self._record(scope, "COMMITTED", ts, result)
+        self._record(scope, "COMMITTED", ts, result, identity=(entry_id, seq, binding))
         return result
 
-    def _record(self, scope: str, outcome: str, ts: int, result: Any) -> None:
+    def _record(self, scope: str, outcome: str, ts: int, result: Any,
+                identity: tuple[str, int, str] | None = None) -> None:
         ref = archive_execution_ref(decision_ref=self._decision_ref, scope=scope,
                                     outcome=outcome, executed_at_ms=ts)
         rec = {"decision_ref": self._decision_ref, "scope": scope, "action_type": ACTION_TYPE,
                "outcome": outcome, "executed_at_ms": ts, "execution_ref": ref}
-        if outcome == "COMMITTED" and isinstance(result, dict):
-            # scope is the attested content address (validated equal to result["doc_hash"]).
+        if outcome == "COMMITTED" and isinstance(result, dict) and identity is not None:
+            # identity holds the values already validated by notarize, not a fresh read.
+            _eid, _seq, _binding = identity
             rec["doc_hash"] = scope
-            rec["entry_id"] = result["entry_id"]
-            rec["seq"] = result["seq"]
-            rec["binding_ref"] = archive_binding_ref(
-                execution_ref=ref, doc_hash=scope,
-                entry_id=result["entry_id"], seq=result["seq"])
+            rec["entry_id"] = _eid
+            rec["seq"] = _seq
+            rec["binding_ref"] = _binding
             if self._bubble is not None:
                 rec["bubble"] = dict(self._bubble)  # snapshot — not a reference
                 rec["bubble_forwarded"] = self._bubble_forward
+                rec["bubble_channel"] = self._bubble_channel
         self.execution_ref = ref
         self.executions.append(rec)
         if self._on:
-            self._on(dict(rec))
+            # A listener gets a deep copy and cannot change the outcome: a raising callback
+            # would otherwise replace the archive error, or report failure for a sealed write.
+            with contextlib.suppress(Exception):
+                _ret = self._on(copy.deepcopy(rec))
+                if inspect.isawaitable(_ret):
+                    # on_execution is synchronous; close a coroutine instead of leaking it
+                    _close = getattr(_ret, "close", None)
+                    if _close is not None:
+                        _close()
 
     def __getattr__(self, name: str) -> Any:
         client = self.__dict__.get("_c")
