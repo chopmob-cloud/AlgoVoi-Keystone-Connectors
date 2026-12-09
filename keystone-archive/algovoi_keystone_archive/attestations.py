@@ -226,8 +226,10 @@ class ScittBackend:
             fields: dict[str, Any] = {
                 "iss": self._issuer,
                 "suite_id": self._suite_id,
-                "action_type": facts["action_type"],
-                "outcome": facts["outcome"],
+                # Exact types: a str subclass can lie about equality, and a reference into the
+                # facts would let a builder rewrite what a later call attests.
+                "action_type": _plain_str(facts["action_type"], "action_type"),
+                "outcome": _plain_str(facts["outcome"], "outcome"),
                 "decision_ref": _bare(facts["decision_ref"]),
                 "execution_ref": _bare(facts["execution_ref"]),
                 "binding_ref": _bare(digest),
@@ -236,7 +238,10 @@ class ScittBackend:
             # era/habitat exist only when a Bubble authority context was bound: a statement must
             # carry the epoch the authority was valid under, and nothing invents one.
             if "era" in facts:
-                fields["era"] = facts["era"]
+                era = facts["era"]
+                if type(era) is not int:
+                    raise AttestationError("era must be an exact int")
+                fields["era"] = era
             if "habitat" in facts:
                 fields["habitat"] = _bare(facts["habitat"])
         except AttestationError:
@@ -258,6 +263,10 @@ class ScittBackend:
         else:
             fields = self._fields(target.facts, target.digest)
             statement = await _invoke(self._make_statement, self._kind, **fields)
+        if not isinstance(statement, Mapping) or not statement:
+            # A builder that returns nothing has produced no statement; digesting None would
+            # certify an absence.
+            raise AttestationError("make_statement returned no statement")
         # Digest before registering: a service that rewrites the statement in place would
         # otherwise leave a digest describing something it never saw.
         statement_digest = _digest(statement)
@@ -402,6 +411,13 @@ class ChainBackend:
                 "receipts": receipts,
                 "status": "FAILED" if failures and (self._require == "all" or not receipts)
                 else "OK"}
+
+
+def _plain_str(value: Any, field: str) -> str:
+    """An exact str, or AttestationError: a subclass can lie about equality downstream."""
+    if type(value) is not str or not value:
+        raise AttestationError(f"{field} must be a non-empty string")
+    return value
 
 
 def _bare(digest: Any) -> str:

@@ -2363,7 +2363,7 @@ def test_a_digest_requires_canonical_json():
 async def test_a_reused_scitt_receipt_cannot_rewrite_the_record():
     receipt = {"log_index": 1, "nested": {"k": [1]}}
 
-    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: {},
+    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: {"t": 1},
                                "register": lambda s: receipt, "issuer": "i", "suite_id": "s"})
     facts = {"binding_ref": "sha256:" + "a" * 64, "action_type": "archive:notarize",
              "outcome": "COMMITTED", "executed_at_ms": 1000,
@@ -2470,3 +2470,54 @@ def test_chain_construction_refuses_a_non_sequence_directly(backends):
 
     with pytest.raises(AttestationError, match="sequence"):
         ChainBackend(backends)
+
+
+@pytest.mark.parametrize("empty", [None, {}, "", 0])
+@pytest.mark.asyncio
+async def test_a_make_statement_that_returns_nothing_is_refused(empty):
+    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: empty,
+                                "register": lambda s: {"ok": 1}, "issuer": "i", "suite_id": "s"})
+    facts = {"binding_ref": "sha256:" + "a" * 64, "action_type": "archive:notarize",
+             "outcome": "COMMITTED", "executed_at_ms": 1000,
+             "decision_ref": "sha256:" + "b" * 64, "execution_ref": "sha256:" + "c" * 64,
+             "era": 1}
+    target = AttestationTarget(facts["binding_ref"], facts)
+    with pytest.raises(AttestationError, match="no statement"):
+        await backend.attest(target)
+
+
+@pytest.mark.asyncio
+async def test_statement_fields_are_exact_types_not_references():
+    class Lying(str):
+        def __eq__(self, other):
+            return True
+
+    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: {"t": 1},
+                                "register": lambda s: {"ok": 1}, "issuer": "i", "suite_id": "s"})
+    facts = {"binding_ref": "sha256:" + "a" * 64, "action_type": Lying("archive:notarize"),
+             "outcome": "COMMITTED", "executed_at_ms": 1000,
+             "decision_ref": "sha256:" + "b" * 64, "execution_ref": "sha256:" + "c" * 64,
+             "era": 1}
+    with pytest.raises(AttestationError, match="not plain data|action_type"):
+        target = AttestationTarget(facts["binding_ref"], facts)
+        await backend.attest(target)
+
+
+@pytest.mark.parametrize("overrides, match", [
+    ({"action_type": ""}, "action_type"),
+    ({"outcome": ""}, "outcome"),
+    ({"era": "1"}, "era"),
+    ({"era": True}, "era"),
+])
+@pytest.mark.asyncio
+async def test_unusable_statement_field_values_are_refused(overrides, match):
+    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: {"t": 1},
+                                "register": lambda s: {"ok": 1}, "issuer": "i", "suite_id": "s"})
+    facts = {"binding_ref": "sha256:" + "a" * 64, "action_type": "archive:notarize",
+             "outcome": "COMMITTED", "executed_at_ms": 1000,
+             "decision_ref": "sha256:" + "b" * 64, "execution_ref": "sha256:" + "c" * 64,
+             "era": 1}
+    facts.update(overrides)
+    target = AttestationTarget(facts["binding_ref"], facts)
+    with pytest.raises(AttestationError, match=match):
+        await backend.attest(target)
