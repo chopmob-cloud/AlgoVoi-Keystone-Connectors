@@ -2611,3 +2611,42 @@ def test_a_str_subclass_digest_is_refused():
     with pytest.raises(AttestationError, match="must be a string"):
         AttestationTarget(Token("a" * 64), {"binding_ref": "a" * 64})
 
+
+
+@pytest.mark.asyncio
+async def test_a_token_mapping_that_raises_on_len_is_refused_cleanly():
+    from collections.abc import Mapping as _M
+
+    class Hostile(_M):
+        def __len__(self):
+            raise RuntimeError("len")
+
+        def __iter__(self):
+            raise RuntimeError("iter")
+
+        def __getitem__(self, key):
+            raise RuntimeError("getitem")
+
+    backend = make_attestation({"kind": "rfc3161", "submit": lambda i: Hostile()})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    with pytest.raises(AttestationError):
+        await backend.attest(target)
+
+
+def test_a_mapping_that_raises_from_keys_is_an_attestation_error():
+    from collections.abc import Mapping as _M
+
+    from algovoi_keystone_archive.attestations import _copy_plain
+
+    class Hostile(_M):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            raise RuntimeError("iter")
+
+        def __getitem__(self, key):
+            raise RuntimeError("getitem")
+
+    with pytest.raises(AttestationError, match="not readable"):
+        _copy_plain(Hostile())

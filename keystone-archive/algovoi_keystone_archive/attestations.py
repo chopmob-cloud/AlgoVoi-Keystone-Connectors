@@ -74,7 +74,14 @@ def _copy_plain(value: Any, _budget: list | None = None, _depth: int = 0) -> Any
         return value
     if isinstance(value, Mapping):
         out = {}
-        for key, item in dict(value).items():
+        try:
+            # A Mapping controls __iter__, keys() and __getitem__; any of them may raise, and a
+            # raw KeyError or RuntimeError escaping here would break the module's error contract.
+            items = dict(value).items()
+        except Exception as exc:
+            raise AttestationError(
+                f"attestation value is not readable: {type(exc).__name__}") from exc
+        for key, item in items:
             # Keys are copied too: an exotic or mutable key would otherwise be shared, and a
             # non-scalar one is not a usable mapping key once rebuilt.
             plain_key = _copy_plain(key, _budget, _depth + 1)
@@ -330,10 +337,10 @@ class Rfc3161Backend:
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         imprint = {"algorithm": "sha256", "digest": _bare(target.digest)}
         token = await _invoke(self._submit, imprint)
-        if not token:
-            # An empty token is a non-attestation, not an empty success.
-            raise AttestationError("rfc3161 submit returned no token")
         if type(token) in (str, bytes):
+            if not token:
+                # An empty token is a non-attestation, not an empty success.
+                raise AttestationError("rfc3161 submit returned no token")
             return {"token": token}
         # Anything else must be a statement-like mapping: a timestamp token is a string, and a
         # truthy scalar or list is not an attestation. Copied first, so a hostile Mapping gives
