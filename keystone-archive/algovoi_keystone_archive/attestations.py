@@ -373,8 +373,8 @@ class ChainBackend:
     def __init__(self, backends, *, require: str = "any", name: str | None = None) -> None:
         try:
             specs = list(backends)
-        except TypeError as exc:
-            raise AttestationError("chain back-end needs a sequence of back-ends") from exc
+        except Exception as exc:
+            raise AttestationError(f"chain back-end needs a sequence of back-ends: {type(exc).__name__}") from exc
         prepared = []
         for spec in specs:
             member = make_attestation(spec)
@@ -493,8 +493,14 @@ def make_attestation(spec: Any):
         return CallableBackend(spec)
     if not isinstance(spec, Mapping):
         raise AttestationError("an attestation spec must be a mapping or a callable")
-    kind = spec.get("kind")
-    body = {k: v for k, v in spec.items() if k != "kind"}
+    # Guard the reads: a hostile Mapping controls __getitem__, keys(), items() and __iter__,
+    # any of which may raise. Config values (callables, URLs) are passed through by reference;
+    # only the act of reading them is guarded.
+    try:
+        kind = spec.get("kind")
+        body = {k: v for k, v in spec.items() if k != "kind"}
+    except Exception as exc:
+        raise AttestationError(f"attestation spec is not readable: {type(exc).__name__}") from exc
     builders = {"callable": CallableBackend, "scitt": ScittBackend, "rekor": RekorBackend,
                 "rfc3161": Rfc3161Backend, "chain": ChainBackend}
     try:

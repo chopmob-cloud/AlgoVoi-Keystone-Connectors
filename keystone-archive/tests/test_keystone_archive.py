@@ -2731,3 +2731,44 @@ async def test_a_hostile_chain_member_result_is_reported_not_raised():
     report = await chain.attest(target)
     assert report["status"] == "FAILED"
     assert report["attempts"][0]["status"] == "FAILED"
+
+
+class _HostileSpec:
+    """Every read raises: make_attestation must guard them."""
+
+    def __getitem__(self, key):
+        raise RuntimeError("getitem")
+
+    def __iter__(self):
+        raise RuntimeError("iter")
+
+    def keys(self):
+        raise RuntimeError("keys")
+
+    def items(self):
+        raise RuntimeError("items")
+
+    def __len__(self):
+        raise RuntimeError("len")
+
+    def __bool__(self):
+        raise RuntimeError("bool")
+
+
+from collections.abc import Mapping as _SpecMappingABC  # noqa: E402
+
+_SpecMappingABC.register(_HostileSpec)
+
+
+def test_a_hostile_spec_mapping_is_refused_as_an_attestation_error():
+    with pytest.raises(AttestationError, match="not readable"):
+        make_attestation(_HostileSpec())
+
+
+def test_a_hostile_chain_backends_iterable_is_refused_as_an_attestation_error():
+    class _HostileIter:
+        def __iter__(self):
+            raise RuntimeError("iter")
+
+    with pytest.raises(AttestationError, match="sequence of back-ends"):
+        make_attestation({"kind": "chain", "backends": _HostileIter()})
