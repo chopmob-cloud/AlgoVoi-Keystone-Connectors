@@ -13,6 +13,11 @@ Design rules, all of which the tests pin:
   carries no SCITT, Rekor or TSA dependency, and no credential ever passes through it.
 * **An attestation is an attestation, not a gate.** A failure, timeout or cancellation is
   recorded beside the binding; the sealed write keeps the verdict it already earned.
+* **Errors are typed; transport failures are recorded.** A bad spec, or a mapping/sequence
+  that raises while being read, surfaces as :class:`AttestationError` so a caller can validate
+  with one ``except`` clause. A transport callable that raises is not an input error: the caller
+  records its original type and text (``anchor_error`` / the attestation's ``error`` field) and
+  never sees it raised.
 * **The target is the binding, not a copy of it.** Every back-end receives the same validated
   facts and the same digest the record carries in ``binding_ref``, so a verifier compares one
   value rather than trusting a narrative.
