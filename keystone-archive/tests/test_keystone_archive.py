@@ -2650,3 +2650,84 @@ def test_a_mapping_that_raises_from_keys_is_an_attestation_error():
 
     with pytest.raises(AttestationError, match="not readable"):
         _copy_plain(Hostile())
+
+
+class _HostileFacts:
+    """Every read raises: nothing may escape from it but AttestationError."""
+
+    def __len__(self):
+        raise RuntimeError("len")
+
+    def __iter__(self):
+        raise RuntimeError("iter")
+
+    def __getitem__(self, key):
+        raise RuntimeError("getitem")
+
+    def keys(self):
+        raise RuntimeError("keys")
+
+    def items(self):
+        raise RuntimeError("items")
+
+    def __contains__(self, key):
+        raise RuntimeError("contains")
+
+    def __bool__(self):
+        raise RuntimeError("bool")
+
+
+from collections.abc import Mapping as _MappingABC  # noqa: E402
+
+_MappingABC.register(_HostileFacts)
+
+
+def test_a_hostile_facts_mapping_is_an_attestation_error_at_construction():
+    with pytest.raises(AttestationError):
+        AttestationTarget("sha256:" + "a" * 64, _HostileFacts())
+
+
+@pytest.mark.parametrize("spec", [
+    {"kind": "callable", "fn": lambda f: _HostileFacts()},
+    {"kind": "rekor", "submit": lambda e: _HostileFacts()},
+    {"kind": "rfc3161", "submit": lambda i: _HostileFacts()},
+])
+@pytest.mark.asyncio
+async def test_a_hostile_result_mapping_is_an_attestation_error(spec):
+    backend = make_attestation(spec)
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    with pytest.raises(AttestationError):
+        await backend.attest(target)
+
+
+@pytest.mark.asyncio
+async def test_a_hostile_register_result_is_an_attestation_error():
+    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: {"t": 1},
+                                "register": lambda s: _HostileFacts(),
+                                "issuer": "i", "suite_id": "s"})
+    facts = {"binding_ref": "sha256:" + "a" * 64, "action_type": "archive:notarize",
+             "outcome": "COMMITTED", "executed_at_ms": 1000,
+             "decision_ref": "sha256:" + "b" * 64, "execution_ref": "sha256:" + "c" * 64,
+             "era": 1}
+    target = AttestationTarget(facts["binding_ref"], facts)
+    with pytest.raises(AttestationError):
+        await backend.attest(target)
+
+
+@pytest.mark.asyncio
+async def test_a_hostile_custom_statement_is_an_attestation_error():
+    backend = make_attestation({"kind": "scitt", "build": lambda t: _HostileFacts(),
+                                "register": lambda s: {"ok": 1}, "issuer": "i", "suite_id": "s"})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    with pytest.raises(AttestationError):
+        await backend.attest(target)
+
+
+@pytest.mark.asyncio
+async def test_a_hostile_chain_member_result_is_reported_not_raised():
+    inner = make_attestation({"kind": "callable", "fn": lambda f: _HostileFacts()})
+    chain = make_attestation({"kind": "chain", "backends": [inner]})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    report = await chain.attest(target)
+    assert report["status"] == "FAILED"
+    assert report["attempts"][0]["status"] == "FAILED"

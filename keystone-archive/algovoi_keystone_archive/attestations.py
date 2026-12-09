@@ -140,7 +140,7 @@ class AttestationTarget:
         self.digest = _bare(digest)
         # Copied first, then validated on the copy: a Mapping that answers differently on each
         # read must not show one binding_ref here and another to a back-end.
-        copied = _copy_plain(dict(facts))
+        copied = _copy_plain(facts)
         if "binding_ref" not in copied:
             raise AttestationError("attestation facts must carry binding_ref")
         if _bare(copied["binding_ref"]) != self.digest:
@@ -179,12 +179,13 @@ class CallableBackend:
         # loop, or the caller's timeout could not fire. It gets its own copy of the facts, so a
         # worker thread that outlives a timeout cannot rewrite what is stored or what a later
         # call sees.
-        value = await _invoke(self._fn, target.copy().facts)
+        raw = await _invoke(self._fn, target.copy().facts)
+        value = _copy_plain(raw)
         if not value:
             # Every sibling back-end rejects an empty result; a callable that silently no-ops
             # must not be journalled as an attestation.
             raise AttestationError("callable returned no receipt")
-        return _copy_plain(value)
+        return value
 
 
 class ScittBackend:
@@ -270,23 +271,30 @@ class ScittBackend:
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         if self._build is not None:
             statement = await _invoke(self._build, target.copy())
-            if not isinstance(statement, Mapping) or not statement:
+            if not isinstance(statement, Mapping):
+                raise AttestationError("custom statement builder returned no statement")
+            # Copied before anything asks it for truthiness: a Mapping controls its own __len__.
+            statement = _copy_plain(statement)
+            if not statement:
                 raise AttestationError("custom statement builder returned no statement")
         else:
             fields = self._fields(target.facts, target.digest)
             statement = await _invoke(self._make_statement, self._kind, **fields)
-        if not isinstance(statement, Mapping) or not statement:
-            # A builder that returns nothing has produced no statement; digesting None would
-            # certify an absence.
-            raise AttestationError("make_statement returned no statement")
+            if not isinstance(statement, Mapping):
+                raise AttestationError("make_statement returned no statement")
+            statement = _copy_plain(statement)
+            if not statement:
+                raise AttestationError("make_statement returned no statement")
         # Digest before registering: a service that rewrites the statement in place would
         # otherwise leave a digest describing something it never saw.
         statement_digest = _digest(statement)
         receipt = await _invoke(self._register, statement)
+        if isinstance(receipt, Mapping):
+            receipt = _copy_plain(receipt)
         if not isinstance(receipt, Mapping) or not receipt:
             raise AttestationError("scitt register returned no receipt")
-        return {"statement": statement_digest,
-                "receipt": _copy_plain(receipt)}
+        return {"statement": statement_digest, "receipt": receipt}
+
 
 
 class RekorBackend:
@@ -311,9 +319,11 @@ class RekorBackend:
             "spec": {"data": {"hash": {"algorithm": "sha256", "value": _bare(target.digest)}}},
         }
         response = await _invoke(self._submit, entry)
+        if isinstance(response, Mapping):
+            response = _copy_plain(response)
         if not isinstance(response, Mapping) or not response:
             raise AttestationError("rekor submit returned no log entry")
-        return {"entry": _copy_plain(response)}
+        return {"entry": response}
 
 
 class Rfc3161Backend:
@@ -400,13 +410,15 @@ class ChainBackend:
         for label, backend in zip(self._labels, self._backends):
             try:
                 receipt = await backend.attest(target.copy())
+                if isinstance(receipt, Mapping):
+                    # Copied inside the try: a report too large to rebuild, or one that raises
+                    # from __len__, is a failure of this member rather than an exception
+                    # escaping the chain's promise that it reports.
+                    receipt = _copy_plain(receipt)
                 if not isinstance(receipt, Mapping) or not receipt:
                     # A back-end that returns nothing usable has not attested anything; saying
                     # OK here would dress a silent non-attestation up as evidence.
                     raise AttestationError("back-end returned no usable receipt")
-                # Copied here, inside the try: a report too large to rebuild is a failure of
-                # this member, not an exception escaping the chain's promise that it reports.
-                receipt = _copy_plain(receipt)
                 if receipt.get("status") == "FAILED":
                     # A nested chain reports its failures as data. Treating that as a receipt
                     # would report an attestation that never happened, but discarding the report
