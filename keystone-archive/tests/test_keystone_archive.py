@@ -2789,3 +2789,72 @@ def test_a_hostile_sequence_subclass_is_an_attestation_error(value_factory):
     from algovoi_keystone_archive.attestations import _copy_plain
     with pytest.raises(AttestationError, match='not readable'):
         _copy_plain(value_factory([1, 2] if value_factory is _HostileList else (1, 2)))
+
+
+def test_a_hostile_kind_is_an_attestation_error():
+    """A kind whose __hash__ raises must surface as AttestationError, not escape."""
+    from collections.abc import Mapping
+    from algovoi_keystone_archive.attestations import make_attestation, AttestationError
+
+    class HostileKind:
+        def __hash__(self):
+            raise RuntimeError('hostile hash')
+        def __eq__(self, other):
+            raise RuntimeError('hostile eq')
+        def __repr__(self):
+            raise RuntimeError('hostile repr')
+
+    class HostileSpec(Mapping):
+        def __init__(self, d):
+            self._d = d
+        def __getitem__(self, k):
+            return self._d[k]
+        def __iter__(self):
+            return iter(self._d)
+        def __len__(self):
+            return len(self._d)
+        def get(self, k, default=None):
+            if k == 'kind':
+                return HostileKind()
+            return default
+        def keys(self):
+            return self._d.keys()
+        def items(self):
+            return self._d.items()
+
+    spec = HostileSpec({'kind': 'callable', 'fn': lambda f: None})
+    with pytest.raises(AttestationError, match='unknown attestation kind'):
+        make_attestation(spec)
+
+
+def test_a_hostile_config_value_inside_a_builder_is_an_attestation_error():
+    """A config value whose __eq__ raises inside a builder must surface as AttestationError."""
+    from collections.abc import Mapping
+    from algovoi_keystone_archive.attestations import make_attestation, AttestationError
+
+    class HostileRequire:
+        def __eq__(self, other):
+            raise RuntimeError('hostile eq')
+        def __ne__(self, other):
+            raise RuntimeError('hostile ne')
+        def __hash__(self):
+            return 1
+
+    class HostileSpec(Mapping):
+        def __init__(self, d):
+            self._d = d
+        def __getitem__(self, k):
+            return self._d[k]
+        def __iter__(self):
+            return iter(self._d)
+        def __len__(self):
+            return len(self._d)
+        def keys(self):
+            return self._d.keys()
+        def items(self):
+            return self._d.items()
+
+    # ChainBackend.__init__ checks require against ('any', 'all'); a hostile __eq__ raises.
+    spec = HostileSpec({'kind': 'chain', 'require': HostileRequire(), 'backends': [{'kind': 'callable', 'fn': lambda f: None}]})
+    with pytest.raises(AttestationError):
+        make_attestation(spec)

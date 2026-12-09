@@ -510,9 +510,10 @@ def make_attestation(spec: Any):
                 "rfc3161": Rfc3161Backend, "chain": ChainBackend}
     try:
         builder = builders[kind]
-    except (KeyError, TypeError):
-        # TypeError covers an unhashable kind; both are configuration errors, not crashes.
-        raise AttestationError(f"unknown attestation kind {kind!r}") from None
+    except Exception:
+        # Covers KeyError (unknown kind), TypeError (unhashable), and hostile
+        # __hash__/__eq__ that raise. All are configuration errors, not crashes.
+        raise AttestationError(f"unknown attestation kind {type(kind).__name__}") from None
     try:
         return builder(**body)
     except AttestationError:
@@ -521,4 +522,9 @@ def make_attestation(spec: Any):
         # A typo'd key or a missing argument is a configuration error like any other; it must
         # arrive as the documented type so callers can validate with one except clause.
         raise AttestationError(
-            f"{kind} back-end rejected its configuration: {exc}") from exc
+            f"{type(kind).__name__} back-end rejected its configuration: {exc}") from exc
+    except Exception as exc:
+        # Hostile __eq__/__hash__/__repr__ on config values can raise anything; convert
+        # so the caller's single except clause still works.
+        raise AttestationError(
+            f"{type(kind).__name__} back-end construction failed: {type(exc).__name__}") from exc
