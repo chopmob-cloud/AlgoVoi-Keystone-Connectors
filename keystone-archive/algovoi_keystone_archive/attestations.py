@@ -52,7 +52,7 @@ _QUERY = re.compile(r"\?[^\s\"']*")
 _USERINFO = re.compile(r"//[^/@\s]+@")
 
 
-def _copy_plain(value: Any, _budget: list | None = None) -> Any:
+def _copy_plain(value: Any, _budget: list | None = None, _depth: int = 0) -> Any:
     """Copy plain containers, at any depth, under a node budget.
 
     Facts are built by the adapter from strings, ints and at most one nested mapping, and a
@@ -63,6 +63,10 @@ def _copy_plain(value: Any, _budget: list | None = None) -> Any:
     """
     if _budget is None:
         _budget = [20000]
+    if _depth > 64:
+        # The node budget alone would let the interpreter hit its recursion limit first, which
+        # escapes as RecursionError rather than the documented type.
+        raise AttestationError("attestation value nested too deeply")
     _budget[0] -= 1
     if _budget[0] < 0:
         raise AttestationError("attestation value too large")
@@ -73,13 +77,13 @@ def _copy_plain(value: Any, _budget: list | None = None) -> Any:
         for key, item in dict(value).items():
             # Keys are copied too: an exotic or mutable key would otherwise be shared, and a
             # non-scalar one is not a usable mapping key once rebuilt.
-            plain_key = _copy_plain(key, _budget)
+            plain_key = _copy_plain(key, _budget, _depth + 1)
             if not isinstance(plain_key, (str, int, float, bool, bytes, type(None))):
                 raise AttestationError("mapping keys must be plain scalars")
-            out[plain_key] = _copy_plain(item, _budget)
+            out[plain_key] = _copy_plain(item, _budget, _depth + 1)
         return out
     if isinstance(value, (list, tuple)):
-        return [_copy_plain(item, _budget) for item in value]
+        return [_copy_plain(item, _budget, _depth + 1) for item in value]
     raise AttestationError(f"{type(value).__name__} is not plain data")
 
 
@@ -127,16 +131,17 @@ class AttestationTarget:
         if not isinstance(facts, Mapping):
             raise AttestationError("attestation facts must be a mapping")
         self.digest = _bare(digest)
-        # The digest a back-end attests must be the one the facts carry. Required, not
-        # "checked if present": the check is worth nothing on a target that omits the key.
-        if "binding_ref" not in facts:
+        # Copied first, then validated on the copy: a Mapping that answers differently on each
+        # read must not show one binding_ref here and another to a back-end.
+        copied = _copy_plain(dict(facts))
+        if "binding_ref" not in copied:
             raise AttestationError("attestation facts must carry binding_ref")
-        if _bare(facts["binding_ref"]) != self.digest:
+        if _bare(copied["binding_ref"]) != self.digest:
             raise AttestationError("attestation target must equal facts['binding_ref']")
         # Every back-end gets its own copy of the whole thing, at every depth: a chain member
         # must not rewrite what the next one attests, and a worker thread that outlives a
         # timeout must not rewrite anything either.
-        self.facts = _copy_plain(dict(facts))
+        self.facts = copied
 
     def copy(self) -> "AttestationTarget":
         """A private target for one back-end: a chain member must not rewrite what the
@@ -328,8 +333,11 @@ class Rfc3161Backend:
         if not token:
             # An empty token is a non-attestation, not an empty success.
             raise AttestationError("rfc3161 submit returned no token")
-        return {"token": token if isinstance(token, (str, bytes))
-                else _digest(token)}
+        if type(token) in (str, bytes):
+            return {"token": token}
+        # Anything else must be a statement-like mapping; a str subclass is refused rather than
+        # handed back by reference.
+        return {"token": _digest(token)}
 
 
 class ChainBackend:
@@ -423,7 +431,8 @@ def _plain_str(value: Any, field: str) -> str:
 
 def _bare(digest: Any) -> str:
     """A published ``sha256:<hex>`` ref reduced to bare lowercase hex."""
-    if not isinstance(digest, str):
+    if type(digest) is not str:
+        # Exact str only: a subclass can answer startswith and __getitem__ for itself.
         raise AttestationError("a digest must be a string")
     value = digest[7:] if digest.startswith("sha256:") else digest
     if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
@@ -438,7 +447,7 @@ def _digest(value: Any) -> str:
 
     try:
         canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         # No default=str: a set or an object would digest by its repr, which is not stable
         # across processes, so the recorded digest could never be reproduced.
         raise AttestationError(

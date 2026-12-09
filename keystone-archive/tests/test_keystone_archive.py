@@ -2529,3 +2529,67 @@ def test_a_chain_name_must_be_a_non_empty_string_when_given():
     with pytest.raises(AttestationError, match="name"):
         ChainBackend([lambda f: {}], name="")
     assert ChainBackend([lambda f: {}]).name.startswith("chain[")
+
+
+def test_a_cyclic_receipt_is_an_attestation_error_not_a_recursion_error():
+    loop: list = []
+    loop.append(loop)
+    with pytest.raises(AttestationError, match="nested too deeply"):
+        _copy_for_test = list  # noqa: F841
+        from algovoi_keystone_archive.attestations import _copy_plain
+        _copy_plain(loop)
+
+
+@pytest.mark.asyncio
+async def test_a_str_subclass_token_is_not_handed_back_by_reference():
+    class Token(str):
+        pass
+
+    backend = make_attestation({"kind": "rfc3161", "submit": lambda i: Token("abc")})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    result = await backend.attest(target)
+    # A subclass is not handed back: it is reduced to its content address, a plain str.
+    assert type(result["token"]) is str
+    assert result["token"].startswith("sha256:")
+
+
+def test_a_mapping_that_lies_on_a_second_read_is_caught():
+    from collections.abc import Mapping as _M
+
+    class Shifty(_M):
+        def __init__(self):
+            self.calls = 0
+
+        def __getitem__(self, key):
+            self.calls += 1
+            if key == "binding_ref":
+                # first read matches, later reads do not
+                return "sha256:" + ("a" if self.calls <= 2 else "b") * 64
+            raise KeyError(key)
+
+        def __iter__(self):
+            return iter(["binding_ref"])
+
+        def __len__(self):
+            return 1
+
+    facts = Shifty()
+    target = AttestationTarget("sha256:" + "a" * 64, facts)
+    assert target.facts["binding_ref"] == "sha256:" + "a" * 64
+
+
+def test_a_str_subclass_digest_is_refused():
+    class Token(str):
+        pass
+
+    with pytest.raises(AttestationError, match="must be a string"):
+        AttestationTarget(Token("a" * 64), {"binding_ref": "a" * 64})
+
+
+def test_a_str_subclass_digest_is_refused():
+    class Token(str):
+        pass
+
+    with pytest.raises(AttestationError, match="must be a string"):
+        AttestationTarget(Token("a" * 64), {"binding_ref": "a" * 64})
+
