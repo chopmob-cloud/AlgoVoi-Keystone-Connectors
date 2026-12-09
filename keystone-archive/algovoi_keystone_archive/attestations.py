@@ -134,7 +134,7 @@ async def _invoke(fn, *args, **kwargs):
 
 
 def _check_name(name: Any) -> str:
-    if not isinstance(name, str) or not name:
+    if type(name) is not str or not name:
         raise AttestationError("a back-end name must be a non-empty string")
     return name
 
@@ -229,12 +229,9 @@ class ScittBackend:
         else:
             if not callable(make_statement):
                 raise AttestationError("scitt back-end needs a callable make_statement")
-            if not isinstance(issuer, str) or not issuer:
-                raise AttestationError("scitt back-end needs a non-empty issuer")
-            if not isinstance(suite_id, str) or not suite_id:
-                raise AttestationError("scitt back-end needs a non-empty suite_id")
-            if not isinstance(statement_kind, str) or not statement_kind:
-                raise AttestationError("scitt back-end needs a non-empty statement_kind")
+            issuer = _plain_str(issuer, "issuer")
+            suite_id = _plain_str(suite_id, "suite_id")
+            statement_kind = _plain_str(statement_kind, "statement_kind")
         self._make_statement = make_statement
         self._register = register
         self._issuer = issuer

@@ -2925,3 +2925,34 @@ def test_a_hostile_algorithm_on_direct_rfc3161_construction_is_an_attestation_er
 
     with pytest.raises(AttestationError, match='algorithm'):
         Rfc3161Backend(lambda i: None, algorithm=HostileAlgorithm())
+
+
+def test_a_hostile_str_subclass_name_is_refused_on_direct_construction():
+    """_check_name must exact-match str, so a str subclass with a hostile __bool__ is refused."""
+    from algovoi_keystone_archive.attestations import CallableBackend, AttestationError
+
+    class HostileStr(str):
+        def __bool__(self):
+            raise RuntimeError('hostile bool')
+        def __len__(self):
+            raise RuntimeError('hostile len')
+
+    with pytest.raises(AttestationError, match='name'):
+        CallableBackend(lambda f: None, name=HostileStr('x'))
+
+
+@pytest.mark.parametrize("field", ["issuer", "suite_id", "statement_kind"])
+def test_a_hostile_str_subclass_scitt_field_is_refused_on_direct_construction(field):
+    """ScittBackend must exact-match its str fields, not isinstance, so a hostile subclass is refused."""
+    from algovoi_keystone_archive.attestations import ScittBackend, AttestationError
+
+    class HostileStr(str):
+        def __bool__(self):
+            raise RuntimeError('hostile bool')
+        def __len__(self):
+            raise RuntimeError('hostile len')
+
+    kwargs = {"make_statement": lambda *a, **k: {}, "register": lambda s: {}, "issuer": "i", "suite_id": "s", "statement_kind": "bind"}
+    kwargs[field] = HostileStr(kwargs[field])
+    with pytest.raises(AttestationError, match=field):
+        ScittBackend(**kwargs)
