@@ -123,7 +123,7 @@ package and no credential passes through it.
 | `attest=` | What it attests with | Needs |
 |---|---|---|
 | `{"kind": "callable", "fn": fn}` | anything you like | a callable taking the facts; equivalent to `anchor=` |
-| `{"kind": "scitt", ...}` | a SCITT `bind` statement, registered with a Transparency Service | `make_statement`, `register`, `issuer`, `suite_id` |
+| `{"kind": "scitt", ...}` | a SCITT statement, registered with a Transparency Service | `register`, plus `make_statement`, `issuer`, `suite_id` (or a custom `build`) |
 | `{"kind": "rekor", "submit": fn}` | a hashedrekord entry over the binding digest | a submit callable |
 | `{"kind": "rfc3161", "submit": fn}` | an RFC 3161 timestamp over the binding digest | a submit callable |
 | `{"kind": "chain", "backends": [...], "require": "any"}` | several of the above, in order | at least one back-end |
@@ -154,6 +154,13 @@ rec["attestation"] = {
   or a signature, so a back-end must not put a credential in a receipt. Values must be plain
   data (str, int, float, bool, bytes, list, dict); an exotic object is refused and the record
   says so.
+- **Our model is the default, not the standard.** The `scitt` back-end defaults to AlgoVoi's
+  internal shape: statement kind `bind`, the fields Bubble's schema expects, the epoch and habitat
+  from the bound authority context. That says nothing about the vocabulary the operator's own
+  SCITT module uses, and nothing here imports Bubble: Bubble keeps its own kinds and schema, and
+  a project with a different statement shape passes `build=`, a callable receiving the target and
+  returning its own statement. `statement_kind=` renames the internal shape without touching the
+  code, and no kind, issuer or suite id is imposed on a `build=` back-end.
 - **Digests in, digests out.** The `scitt` back-end needs `decision_ref`, `execution_ref` and
   `binding_ref` as 64-character lowercase sha256 hex, because Bubble's statement schema
   rejects anything else; the `sha256:` prefix is stripped, not tolerated.

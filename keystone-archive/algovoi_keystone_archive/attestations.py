@@ -147,56 +147,81 @@ class CallableBackend:
 
 
 class ScittBackend:
-    """A SCITT Transparency Service: sign a bind statement, ask the service to register it.
+    """A SCITT Transparency Service: build a statement, ask the service to register it.
 
-    Both halves are injected -- ``make_statement(**fields)`` builds and validates the payload,
-    ``register(statement)`` returns the receipt. Bubble's ``scitt_binding`` module satisfies
-    both, but nothing here imports it.
+    Two shapes, and the difference matters. By default this uses AlgoVoi's internal model -- the
+    ``bind`` statement kind with the fields Bubble's schema expects -- which says nothing about
+    the standard the operator's own SCITT module uses: Bubble keeps its own vocabulary and its
+    own schema, and nothing here imports it. A project whose statement shape differs supplies
+    ``build``, a callable receiving the target and returning its own statement, and then this
+    back-end is standard-neutral rather than AlgoVoi-shaped.
+
+    ``make_statement`` and ``register`` are injected either way, so the package carries no SCITT
+    dependency and no credential.
     """
 
     kind = "scitt"
 
-    def __init__(self, make_statement: Callable[..., Any], register: Callable[..., Any],
-                 *, issuer: str, suite_id: str, name: str = "scitt") -> None:
-        for label, fn in (("make_statement", make_statement), ("register", register)):
-            if not callable(fn):
-                raise AttestationError(f"scitt back-end needs a callable {label}")
-        if not isinstance(issuer, str) or not issuer:
-            raise AttestationError("scitt back-end needs a non-empty issuer")
-        if not isinstance(suite_id, str) or not suite_id:
-            raise AttestationError("scitt back-end needs a non-empty suite_id")
+    def __init__(self, make_statement: Callable[..., Any] | None = None,
+                 register: Callable[..., Any] | None = None, *, issuer: str | None = None,
+                 suite_id: str | None = None, statement_kind: str = "bind",
+                 build: Callable[[AttestationTarget], Any] | None = None,
+                 name: str = "scitt") -> None:
+        if not callable(register):
+            raise AttestationError("scitt back-end needs a callable register")
+        if build is not None:
+            # A custom statement shape replaces the internal model entirely: no kind, issuer or
+            # suite id is imposed on it.
+            if not callable(build):
+                raise AttestationError("scitt back-end build must be callable")
+        else:
+            if not callable(make_statement):
+                raise AttestationError("scitt back-end needs a callable make_statement")
+            if not isinstance(issuer, str) or not issuer:
+                raise AttestationError("scitt back-end needs a non-empty issuer")
+            if not isinstance(suite_id, str) or not suite_id:
+                raise AttestationError("scitt back-end needs a non-empty suite_id")
+            if not isinstance(statement_kind, str) or not statement_kind:
+                raise AttestationError("scitt back-end needs a non-empty statement_kind")
         self._make_statement = make_statement
         self._register = register
         self._issuer = issuer
         self._suite_id = suite_id
+        self._kind = statement_kind
+        self._build = build
         self.name = name
 
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
-        facts = target.facts
-        fields: dict[str, Any] = {
-            "iss": self._issuer,
-            "suite_id": self._suite_id,
-            "action_type": facts["action_type"],
-            "outcome": facts["outcome"],
-            "decision_ref": _bare(target.facts["decision_ref"]),
-            "execution_ref": _bare(facts["execution_ref"]),
-            "binding_ref": _bare(target.digest),
-            "ts": int(facts["executed_at_ms"]) // 1000,
-        }
-        # era/habitat exist only when a Bubble authority context was bound: a statement must
-        # carry the epoch the authority was valid under, and nothing invents one.
-        if "era" in facts:
-            fields["era"] = facts["era"]
-        if "habitat" in facts:
-            fields["habitat"] = _bare(facts["habitat"])
-        if "era" not in fields:
-            raise AttestationError(
-                "a bind statement needs the Bubble era; bind an authority context first")
-        statement = await _invoke(self._make_statement, "bind", **fields)
+        if self._build is not None:
+            statement = await _invoke(self._build, target)
+            if not isinstance(statement, Mapping) or not statement:
+                raise AttestationError("custom statement builder returned no statement")
+        else:
+            facts = target.facts
+            fields: dict[str, Any] = {
+                "iss": self._issuer,
+                "suite_id": self._suite_id,
+                "action_type": facts["action_type"],
+                "outcome": facts["outcome"],
+                "decision_ref": _bare(facts["decision_ref"]),
+                "execution_ref": _bare(facts["execution_ref"]),
+                "binding_ref": _bare(target.digest),
+                "ts": int(facts["executed_at_ms"]) // 1000,
+            }
+            # era/habitat exist only when a Bubble authority context was bound: a statement
+            # must carry the epoch the authority was valid under, and nothing invents one.
+            if "era" in facts:
+                fields["era"] = facts["era"]
+            if "habitat" in facts:
+                fields["habitat"] = _bare(facts["habitat"])
+            if "era" not in fields:
+                raise AttestationError(
+                    "a bind statement needs the Bubble era; bind an authority context first")
+            statement = await _invoke(self._make_statement, self._kind, **fields)
         receipt = await _invoke(self._register, statement)
         if not isinstance(receipt, Mapping) or not receipt:
             raise AttestationError("scitt register returned no receipt")
-        return {"statement_digest": _digest(statement), "receipt": dict(receipt)}
+        return {"statement": _digest(statement), "receipt": dict(receipt)}
 
 
 class RekorBackend:

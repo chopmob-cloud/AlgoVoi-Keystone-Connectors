@@ -2137,3 +2137,64 @@ def test_attestation_target_refuses_deeply_nested_facts():
     facts = {"binding_ref": "sha256:" + "a" * 64, "extra": deep}
     with pytest.raises(AttestationError, match="nested too deeply"):
         AttestationTarget(facts["binding_ref"], facts)
+
+
+@pytest.mark.asyncio
+async def test_scitt_statement_kind_is_configurable():
+    """Bubble's kind is our default, not a constraint on anyone else's vocabulary."""
+    make_statement, register, seen = _scitt_pair()
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        bubble_authority_blob=_BLOB, bubble_habitat="ab" * 32, bubble_epoch=_EPOCH,
+        attest={"kind": "scitt", "make_statement": make_statement, "register": register,
+                "issuer": "svc", "suite_id": "suite", "statement_kind": "attest-binding"})
+    await client.notarize(data=b"doc")
+    assert seen["kind"] == "attest-binding"
+    assert client.executions[-1]["attestation"]["status"] == "OK"
+
+
+@pytest.mark.asyncio
+async def test_scitt_accepts_a_wholly_custom_statement_shape():
+    """A project with its own standard supplies build=; no kind, issuer or suite id is imposed."""
+    registered = []
+
+    def build(target):
+        return {"custom": target.digest, "epoch": target.facts["era"]}
+
+    def register(statement):
+        registered.append(statement)
+        return {"ok": True, "id": "x"}
+
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        bubble_authority_blob=_BLOB, bubble_habitat="ab" * 32, bubble_epoch=_EPOCH,
+        attest={"kind": "scitt", "register": register, "build": build})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec["attestation"]["status"] == "OK"
+    assert registered[0]["custom"] == rec["binding_ref"].removeprefix("sha256:")
+    assert registered[0]["epoch"] == _EPOCH
+
+
+@pytest.mark.parametrize("spec, match", [
+    ({"kind": "scitt", "register": lambda s: {}}, "make_statement"),
+    ({"kind": "scitt", "make_statement": lambda *a, **k: {}, "register": lambda s: {},
+      "issuer": "i", "suite_id": "s", "statement_kind": ""}, "statement_kind"),
+    ({"kind": "scitt", "register": lambda s: {}, "build": "not-callable"}, "build"),
+    ({"kind": "scitt", "build": lambda t: {"a": 1}}, "register"),
+])
+def test_scitt_configuration_fails_at_construction(spec, match):
+    with pytest.raises(AttestationError, match=match):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION, attest=spec)
+
+
+@pytest.mark.asyncio
+async def test_scitt_custom_builder_must_return_a_statement():
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        bubble_authority_blob=_BLOB, bubble_habitat="ab" * 32, bubble_epoch=_EPOCH,
+        attest={"kind": "scitt", "register": lambda s: {"ok": True}, "build": lambda t: None})
+    await client.notarize(data=b"doc")
+    att = client.executions[-1]["attestation"]
+    assert att["status"] == "FAILED"
+    assert "no statement" in att["error"]
