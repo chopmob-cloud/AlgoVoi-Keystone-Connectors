@@ -372,7 +372,8 @@ class ChainBackend:
         self._backends = prepared
         self._labels = labels
         self._require = require
-        self.name = _check_name(name or "chain[" + ",".join(labels) + "]")
+        self.name = ("chain[" + ",".join(labels) + "]" if name is None
+                     else _check_name(name))
 
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         attempts: list[dict[str, Any]] = []

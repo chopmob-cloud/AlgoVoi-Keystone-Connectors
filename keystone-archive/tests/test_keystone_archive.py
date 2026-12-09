@@ -2521,3 +2521,11 @@ async def test_unusable_statement_field_values_are_refused(overrides, match):
     target = AttestationTarget(facts["binding_ref"], facts)
     with pytest.raises(AttestationError, match=match):
         await backend.attest(target)
+
+
+def test_a_chain_name_must_be_a_non_empty_string_when_given():
+    from algovoi_keystone_archive.attestations import ChainBackend
+
+    with pytest.raises(AttestationError, match="name"):
+        ChainBackend([lambda f: {}], name="")
+    assert ChainBackend([lambda f: {}]).name.startswith("chain[")
