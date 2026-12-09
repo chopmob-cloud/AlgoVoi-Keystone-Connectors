@@ -2772,3 +2772,20 @@ def test_a_hostile_chain_backends_iterable_is_refused_as_an_attestation_error():
 
     with pytest.raises(AttestationError, match="sequence of back-ends"):
         make_attestation({"kind": "chain", "backends": _HostileIter()})
+
+
+class _HostileList(list):
+    def __iter__(self):
+        raise RuntimeError('hostile iter')
+
+
+class _HostileTuple(tuple):
+    def __iter__(self):
+        raise RuntimeError('hostile iter')
+
+
+@pytest.mark.parametrize('value_factory', [_HostileList, _HostileTuple])
+def test_a_hostile_sequence_subclass_is_an_attestation_error(value_factory):
+    from algovoi_keystone_archive.attestations import _copy_plain
+    with pytest.raises(AttestationError, match='not readable'):
+        _copy_plain(value_factory([1, 2] if value_factory is _HostileList else (1, 2)))

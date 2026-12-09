@@ -90,7 +90,12 @@ def _copy_plain(value: Any, _budget: list | None = None, _depth: int = 0) -> Any
             out[plain_key] = _copy_plain(item, _budget, _depth + 1)
         return out
     if isinstance(value, (list, tuple)):
-        return [_copy_plain(item, _budget, _depth + 1) for item in value]
+        try:
+            items = list(value)
+        except Exception as exc:
+            raise AttestationError(
+                f"attestation value is not readable: {type(exc).__name__}") from exc
+        return [_copy_plain(item, _budget, _depth + 1) for item in items]
     raise AttestationError(f"{type(value).__name__} is not plain data")
 
 
