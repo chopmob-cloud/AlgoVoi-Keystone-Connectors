@@ -2858,3 +2858,37 @@ def test_a_hostile_config_value_inside_a_builder_is_an_attestation_error():
     spec = HostileSpec({'kind': 'chain', 'require': HostileRequire(), 'backends': [{'kind': 'callable', 'fn': lambda f: None}]})
     with pytest.raises(AttestationError):
         make_attestation(spec)
+
+
+
+def test_a_hostile_chain_member_receipt_is_copied_before_truthiness():
+    """A chain member's receipt whose __bool__ raises must be copied before truthiness is checked."""
+    import asyncio
+    from collections.abc import Mapping
+    from algovoi_keystone_archive.attestations import (
+        AttestationTarget, CallableBackend, ChainBackend, AttestationError)
+
+    class HostileReceipt(Mapping):
+        def __init__(self, d):
+            self._d = d
+        def __getitem__(self, k):
+            return self._d[k]
+        def __iter__(self):
+            return iter(self._d)
+        def __len__(self):
+            raise RuntimeError('hostile len')
+        def __bool__(self):
+            raise RuntimeError('hostile bool')
+
+    class HostileBackend(CallableBackend):
+        async def attest(self, target):
+            return HostileReceipt({'status': 'OK', 'entry_id': '123'})
+
+    ref = 'sha256:' + 'a' * 64
+    target = AttestationTarget(ref, {'action_type': 'archive:seal', 'binding_ref': ref})
+
+    # The chain copies the receipt before asking it for truthiness, so the hostile
+    # __bool__ is never triggered: the copy converts it to a plain dict.
+    chain = ChainBackend([HostileBackend(lambda f: None)])
+    report = asyncio.run(chain.attest(target))
+    assert report['attempts'][0]['status'] == 'OK'
