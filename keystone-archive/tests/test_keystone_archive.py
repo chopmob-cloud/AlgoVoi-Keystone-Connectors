@@ -2451,3 +2451,22 @@ def test_an_exotic_mapping_key_is_refused():
     facts = {"binding_ref": "sha256:" + "a" * 64, "extra": {Key(): 1}}
     with pytest.raises(AttestationError, match="not plain data|plain scalars"):
         AttestationTarget(facts["binding_ref"], facts)
+
+
+@pytest.mark.parametrize("spec", [
+    {"kind": "chain", "backends": [None]},
+    {"kind": "chain", "backends": 5},
+    {"kind": "rekor", "submit": lambda e: {}, "name": None},
+    {"kind": "callable", "fn": lambda f: {}, "name": ""},
+])
+def test_a_malformed_member_or_name_is_an_attestation_error(spec):
+    with pytest.raises(AttestationError):
+        make_attestation(spec)
+
+
+@pytest.mark.parametrize("backends", [5, None, 3.5])
+def test_chain_construction_refuses_a_non_sequence_directly(backends):
+    from algovoi_keystone_archive.attestations import ChainBackend
+
+    with pytest.raises(AttestationError, match="sequence"):
+        ChainBackend(backends)

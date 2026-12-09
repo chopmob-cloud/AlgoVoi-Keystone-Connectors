@@ -112,6 +112,12 @@ async def _invoke(fn, *args, **kwargs):
     return value
 
 
+def _check_name(name: Any) -> str:
+    if not isinstance(name, str) or not name:
+        raise AttestationError("a back-end name must be a non-empty string")
+    return name
+
+
 class AttestationTarget:
     """What a back-end is asked to attest: the validated facts and the binding digest."""
 
@@ -154,7 +160,7 @@ class CallableBackend:
         if not callable(fn):
             raise AttestationError("callable back-end needs a callable")
         self._fn = fn
-        self.name = name or "callable"
+        self.name = _check_name("callable" if name is None else name)
 
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         # Off the loop: a transparency client that blocks on a socket must never hold the event
@@ -212,7 +218,7 @@ class ScittBackend:
         self._suite_id = suite_id
         self._kind = statement_kind
         self._build = build
-        self.name = name
+        self.name = _check_name(name)
 
     def _fields(self, facts: Mapping[str, Any], digest: str) -> dict[str, Any]:
         """AlgoVoi's internal statement fields, or AttestationError if the facts cannot carry them."""
@@ -275,7 +281,7 @@ class RekorBackend:
         if not callable(submit):
             raise AttestationError("rekor back-end needs a callable submit")
         self._submit = submit
-        self.name = name
+        self.name = _check_name(name)
 
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         entry = {
@@ -305,7 +311,7 @@ class Rfc3161Backend:
         if algorithm != "sha256":
             raise AttestationError("only sha256 imprints are supported")
         self._submit = submit
-        self.name = name
+        self.name = _check_name(name)
 
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         imprint = {"algorithm": "sha256", "digest": _bare(target.digest)}
@@ -328,7 +334,17 @@ class ChainBackend:
     kind = "chain"
 
     def __init__(self, backends, *, require: str = "any", name: str | None = None) -> None:
-        prepared = [make_attestation(spec) for spec in backends]
+        try:
+            specs = list(backends)
+        except TypeError as exc:
+            raise AttestationError("chain back-end needs a sequence of back-ends") from exc
+        prepared = []
+        for spec in specs:
+            member = make_attestation(spec)
+            if member is None:
+                # None means "no attestation" at the top level; inside a chain it is a hole.
+                raise AttestationError("a chain member cannot be None")
+            prepared.append(member)
         if not prepared:
             raise AttestationError("chain back-end needs at least one back-end")
         if require not in ("any", "all"):
@@ -347,7 +363,7 @@ class ChainBackend:
         self._backends = prepared
         self._labels = labels
         self._require = require
-        self.name = name or "chain[" + ",".join(labels) + "]"
+        self.name = _check_name(name or "chain[" + ",".join(labels) + "]")
 
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         attempts: list[dict[str, Any]] = []
