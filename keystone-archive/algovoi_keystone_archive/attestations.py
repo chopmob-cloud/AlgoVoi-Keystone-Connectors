@@ -52,19 +52,27 @@ _QUERY = re.compile(r"\?[^\s\"']*")
 _USERINFO = re.compile(r"//[^/@\s]+@")
 
 
-def _copy_plain(value: Any, depth: int = 0) -> Any:
-    """Deep copy plain containers; anything else is handed over as it is.
+def _copy_plain(value: Any, _budget: list | None = None) -> Any:
+    """Copy plain containers, at any depth, under a node budget.
 
-    Facts are built by the adapter from strings, ints and at most one nested mapping, so this is
-    enough to give every back-end an object of its own without trusting a __deepcopy__.
+    Facts are built by the adapter from strings, ints and at most one nested mapping, and a
+    receipt is whatever a transport returned. Both are rebuilt here so no caller- or
+    transport-owned object is handed back by reference, and the budget stops a shared-child
+    structure expanding exponentially. Anything that is not a plain container is refused rather
+    than shared.
     """
-    if depth > 16:
-        raise AttestationError("attestation facts nested too deeply")
-    if isinstance(value, dict):
-        return {key: _copy_plain(item, depth + 1) for key, item in dict(value).items()}
+    if _budget is None:
+        _budget = [20000]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise AttestationError("attestation value too large")
+    if value is None or type(value) in (bool, int, float, str, bytes):
+        return value
+    if isinstance(value, Mapping):
+        return {key: _copy_plain(item, _budget) for key, item in dict(value).items()}
     if isinstance(value, (list, tuple)):
-        return [_copy_plain(item, depth + 1) for item in value]
-    return value
+        return [_copy_plain(item, _budget) for item in value]
+    raise AttestationError(f"{type(value).__name__} is not plain data")
 
 
 def _exc_text(exc: BaseException) -> str:
@@ -142,8 +150,15 @@ class CallableBackend:
 
     async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
         # Off the loop: a transparency client that blocks on a socket must never hold the event
-        # loop, or the caller's timeout could not fire.
-        return await _invoke(self._fn, target.facts)
+        # loop, or the caller's timeout could not fire. It gets its own copy of the facts, so a
+        # worker thread that outlives a timeout cannot rewrite what is stored or what a later
+        # call sees.
+        value = await _invoke(self._fn, target.copy().facts)
+        if not value:
+            # Every sibling back-end rejects an empty result; a callable that silently no-ops
+            # must not be journalled as an attestation.
+            raise AttestationError("callable returned no receipt")
+        return _copy_plain(value)
 
 
 class ScittBackend:
@@ -191,13 +206,9 @@ class ScittBackend:
         self._build = build
         self.name = name
 
-    async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
-        if self._build is not None:
-            statement = await _invoke(self._build, target)
-            if not isinstance(statement, Mapping) or not statement:
-                raise AttestationError("custom statement builder returned no statement")
-        else:
-            facts = target.facts
+    def _fields(self, facts: Mapping[str, Any], digest: str) -> dict[str, Any]:
+        """AlgoVoi's internal statement fields, or AttestationError if the facts cannot carry them."""
+        try:
             fields: dict[str, Any] = {
                 "iss": self._issuer,
                 "suite_id": self._suite_id,
@@ -205,23 +216,42 @@ class ScittBackend:
                 "outcome": facts["outcome"],
                 "decision_ref": _bare(facts["decision_ref"]),
                 "execution_ref": _bare(facts["execution_ref"]),
-                "binding_ref": _bare(target.digest),
+                "binding_ref": _bare(digest),
                 "ts": int(facts["executed_at_ms"]) // 1000,
             }
-            # era/habitat exist only when a Bubble authority context was bound: a statement
-            # must carry the epoch the authority was valid under, and nothing invents one.
+            # era/habitat exist only when a Bubble authority context was bound: a statement must
+            # carry the epoch the authority was valid under, and nothing invents one.
             if "era" in facts:
                 fields["era"] = facts["era"]
             if "habitat" in facts:
                 fields["habitat"] = _bare(facts["habitat"])
-            if "era" not in fields:
-                raise AttestationError(
-                    "a bind statement needs the Bubble era; bind an authority context first")
+        except AttestationError:
+            raise
+        except Exception as exc:
+            # A back-end refusal the connector can record, not a KeyError out of the middle of it.
+            raise AttestationError(
+                f"binding facts are not usable for a statement: {type(exc).__name__}") from exc
+        if "era" not in fields:
+            raise AttestationError(
+                "a bind statement needs the Bubble era; bind an authority context first")
+        return fields
+
+    async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
+        if self._build is not None:
+            statement = await _invoke(self._build, target.copy())
+            if not isinstance(statement, Mapping) or not statement:
+                raise AttestationError("custom statement builder returned no statement")
+        else:
+            fields = self._fields(target.facts, target.digest)
             statement = await _invoke(self._make_statement, self._kind, **fields)
+        # Digest before registering: a service that rewrites the statement in place would
+        # otherwise leave a digest describing something it never saw.
+        statement_digest = _digest(statement)
         receipt = await _invoke(self._register, statement)
         if not isinstance(receipt, Mapping) or not receipt:
             raise AttestationError("scitt register returned no receipt")
-        return {"statement": _digest(statement), "receipt": dict(receipt)}
+        return {"statement": statement_digest,
+                "receipt": _copy_plain(receipt)}
 
 
 class RekorBackend:
@@ -248,7 +278,7 @@ class RekorBackend:
         response = await _invoke(self._submit, entry)
         if not isinstance(response, Mapping) or not response:
             raise AttestationError("rekor submit returned no log entry")
-        return {"entry": dict(response)}
+        return {"entry": _copy_plain(response)}
 
 
 class Rfc3161Backend:
@@ -275,7 +305,8 @@ class Rfc3161Backend:
         if not token:
             # An empty token is a non-attestation, not an empty success.
             raise AttestationError("rfc3161 submit returned no token")
-        return {"token": token if isinstance(token, (str, bytes)) else _digest(token)}
+        return {"token": token if isinstance(token, (str, bytes))
+                else _digest(token)}
 
 
 class ChainBackend:
@@ -323,15 +354,20 @@ class ChainBackend:
                     raise AttestationError("back-end returned no usable receipt")
                 if isinstance(receipt, Mapping) and receipt.get("status") == "FAILED":
                     # A nested chain reports its failures as data. Treating that as a receipt
-                    # would report an attestation that never happened.
-                    raise AttestationError("back-end reported failure")
+                    # would report an attestation that never happened, but discarding the report
+                    # would hide which part of the chain failed and why.
+                    failures += 1
+                    attempts.append({"backend": label, "status": "FAILED",
+                                     "error": "back-end reported failure",
+                                     "report": _copy_plain(receipt)})
+                    continue
             except Exception as exc:
                 failures += 1
                 attempts.append({"backend": label, "status": "FAILED",
                                  "error": redact(_exc_text(exc))})
                 continue
             attempts.append({"backend": label, "status": "OK"})
-            receipts[label] = receipt
+            receipts[label] = _copy_plain(receipt)
             if self._require == "any":
                 break
         # Attempts and receipts are built fresh on every call and nothing stores them, so
@@ -358,9 +394,12 @@ def _digest(value: Any) -> str:
     import json
 
     try:
-        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-    except Exception as exc:
-        raise AttestationError(f"statement is not serialisable: {type(exc).__name__}") from exc
+        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        # No default=str: a set or an object would digest by its repr, which is not stable
+        # across processes, so the recorded digest could never be reproduced.
+        raise AttestationError(
+            f"statement is not canonical JSON: {type(exc).__name__}") from exc
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -382,14 +421,19 @@ def make_attestation(spec: Any):
         raise AttestationError("an attestation spec must be a mapping or a callable")
     kind = spec.get("kind")
     body = {k: v for k, v in spec.items() if k != "kind"}
-    if kind == "callable":
-        return CallableBackend(**body)
-    if kind == "scitt":
-        return ScittBackend(**body)
-    if kind == "rekor":
-        return RekorBackend(**body)
-    if kind == "rfc3161":
-        return Rfc3161Backend(**body)
-    if kind == "chain":
-        return ChainBackend(**body)
-    raise AttestationError(f"unknown attestation kind {kind!r}")
+    builders = {"callable": CallableBackend, "scitt": ScittBackend, "rekor": RekorBackend,
+                "rfc3161": Rfc3161Backend, "chain": ChainBackend}
+    try:
+        builder = builders[kind]
+    except (KeyError, TypeError):
+        # TypeError covers an unhashable kind; both are configuration errors, not crashes.
+        raise AttestationError(f"unknown attestation kind {kind!r}") from None
+    try:
+        return builder(**body)
+    except AttestationError:
+        raise
+    except TypeError as exc:
+        # A typo'd key or a missing argument is a configuration error like any other; it must
+        # arrive as the documented type so callers can validate with one except clause.
+        raise AttestationError(
+            f"{kind} back-end rejected its configuration: {exc}") from exc

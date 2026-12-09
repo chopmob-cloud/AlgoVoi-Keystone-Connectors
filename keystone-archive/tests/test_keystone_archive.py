@@ -1557,7 +1557,7 @@ async def test_uncopyable_anchor_result_is_not_stored_by_reference():
     await client.notarize(data=b"doc")
     rec = client.executions[-1]
     assert "anchor" not in rec
-    assert rec["anchor_error"].startswith("anchor result not plain data")
+    assert "not plain data" in rec["anchor_error"]
 
 
 @pytest.mark.asyncio
@@ -1635,7 +1635,7 @@ async def test_anchor_result_with_an_exotic_object_is_rejected():
     await client.notarize(data=b"doc")
     rec = client.executions[-1]
     assert "anchor" not in rec
-    assert rec["anchor_error"].startswith("anchor result not plain data")
+    assert "not plain data" in rec["anchor_error"]
 
 
 @pytest.mark.asyncio
@@ -1705,7 +1705,8 @@ async def test_anchor_result_sharing_children_is_bounded():
     rec = client.executions[-1]
     assert elapsed < 5.0, f"plain-data rebuild took {elapsed:.2f}s"
     assert "anchor" not in rec
-    assert rec["anchor_error"].startswith("anchor result not plain data")
+    assert ("too large" in rec["anchor_error"]
+            or "not plain data" in rec["anchor_error"])
 
 
 @pytest.mark.parametrize("bad", [True, False, float("inf"), float("nan"), -1, 0])
@@ -2013,7 +2014,7 @@ async def test_chain_treats_a_receiptless_back_end_as_a_failure():
     result = await chain.attest(AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64}))
     assert result["status"] == "FAILED"
     assert result["attempts"][0]["status"] == "FAILED"
-    assert "no usable receipt" in result["attempts"][0]["error"]
+    assert "receipt" in result["attempts"][0]["error"]
 
 
 @pytest.mark.asyncio
@@ -2130,12 +2131,13 @@ async def test_a_back_end_that_returns_nothing_is_not_a_success():
     assert att["receipt"] is None
 
 
-def test_attestation_target_refuses_deeply_nested_facts():
-    deep: dict = {}
-    for _ in range(20):
-        deep = {"n": deep}
-    facts = {"binding_ref": "sha256:" + "a" * 64, "extra": deep}
-    with pytest.raises(AttestationError, match="nested too deeply"):
+def test_attestation_target_refuses_an_exploding_facts_structure():
+    """A shared-child DAG must not expand without bound while the facts are copied."""
+    node: dict = {"leaf": 1}
+    for _ in range(40):
+        node = {"l": node, "r": node}
+    facts = {"binding_ref": "sha256:" + "a" * 64, "extra": node}
+    with pytest.raises(AttestationError, match="too large"):
         AttestationTarget(facts["binding_ref"], facts)
 
 
@@ -2198,3 +2200,225 @@ async def test_scitt_custom_builder_must_return_a_statement():
     att = client.executions[-1]["attestation"]
     assert att["status"] == "FAILED"
     assert "no statement" in att["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [None, "", 0, False, [], {}])
+async def test_a_callable_returning_nothing_usable_is_a_failure(empty):
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "callable", "fn": lambda f: empty})
+    await client.notarize(data=b"doc")
+    att = client.executions[-1]["attestation"]
+    assert att["status"] == "FAILED"
+    assert att["receipt"] is None
+    assert att["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_standalone_callable_cannot_rewrite_the_stored_facts():
+    """Reusing one target must not let a callable's mutation leak into the next call."""
+    seen = []
+
+    def vandal(facts):
+        seen.append(facts["binding_ref"])
+        facts["binding_ref"] = "sha256:" + "0" * 64
+        return {"r": 1}
+
+    backend = make_attestation({"kind": "callable", "fn": vandal})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    await backend.attest(target)
+    await backend.attest(target)
+    assert seen == ["sha256:" + "a" * 64] * 2
+    assert target.facts["binding_ref"] == "sha256:" + "a" * 64
+
+
+def test_facts_copy_walks_custom_mappings():
+    from types import MappingProxyType
+
+    inner = MappingProxyType({"k": [1]})
+    facts = {"binding_ref": "sha256:" + "a" * 64, "nested": inner}
+    target = AttestationTarget(facts["binding_ref"], facts)
+    assert isinstance(target.facts["nested"], dict)
+    assert target.facts["nested"] == {"k": [1]}
+    target.facts["nested"]["k"].append(2)
+    assert inner["k"] == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_reused_transport_response_cannot_rewrite_the_record():
+    payload = {"log_index": 1, "nested": {"k": [1]}}
+
+    def submit(entry):
+        return payload
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "rekor", "submit": submit})
+    await client.notarize(data=b"doc")
+    payload["nested"]["k"].append(2)
+    payload["log_index"] = 99
+    stored = client.executions[-1]["attestation"]["receipt"]["entry"]
+    assert stored == {"log_index": 1, "nested": {"k": [1]}}
+
+
+@pytest.mark.asyncio
+async def test_a_custom_builder_cannot_rewrite_the_target():
+    """A builder gets its own target: mutating it must not change the caller's or the digest."""
+    def build(target):
+        target.facts["binding_ref"] = "sha256:" + "0" * 64
+        return {"statement": "x"}
+
+    backend = make_attestation({"kind": "scitt", "register": lambda s: {"ok": 1}, "build": build})
+    facts = {"binding_ref": "sha256:" + "a" * 64, "action_type": "archive:notarize",
+             "outcome": "COMMITTED", "executed_at_ms": 1000,
+             "decision_ref": "sha256:" + "b" * 64, "execution_ref": "sha256:" + "c" * 64,
+             "era": 1, "habitat": "ab" * 32}
+    target = AttestationTarget(facts["binding_ref"], facts)
+    await backend.attest(target)
+    assert target.facts["binding_ref"] == "sha256:" + "a" * 64
+    assert facts["binding_ref"] == "sha256:" + "a" * 64
+
+
+@pytest.mark.asyncio
+async def test_a_nested_chain_failure_keeps_its_report():
+    def broken(facts):
+        raise RuntimeError("grandchild down")
+
+    inner = {"kind": "chain", "require": "all", "backends": [broken],
+             "name": "inner"}
+    outer = {"kind": "chain", "require": "any", "backends": [inner, lambda f: {"r": "ok"}]}
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, attest=outer)
+    await client.notarize(data=b"doc")
+    attempts = client.executions[-1]["attestation"]["receipt"]["attempts"]
+    assert attempts[0]["backend"] == "inner"
+    assert attempts[0]["status"] == "FAILED"
+    assert "grandchild down" in attempts[0]["report"]["attempts"][0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_the_statement_digest_is_taken_before_registration():
+    from algovoi_keystone_archive.attestations import _digest
+
+    def make_statement(kind, **fields):
+        return {"typ": f"urn:{kind}", **fields}
+
+    at_register = {}
+
+    def register(statement):
+        at_register["digest"] = _digest(statement)   # what the service actually received
+        statement["tampered"] = True                 # and then rewrites it
+        return {"ok": 1}
+
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        bubble_authority_blob=_BLOB, bubble_habitat="ab" * 32, bubble_epoch=_EPOCH,
+        attest={"kind": "scitt", "make_statement": make_statement, "register": register,
+                "issuer": "svc", "suite_id": "suite"})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    published = rec["attestation"]["receipt"]["statement"]
+    assert published == at_register["digest"]
+    assert published.startswith("sha256:")
+
+
+@pytest.mark.asyncio
+async def test_a_reused_transport_object_cannot_rewrite_an_already_returned_receipt():
+    payload = {"log_index": 1, "nested": {"k": [1]}}
+
+    backend = make_attestation({"kind": "rekor", "submit": lambda entry: payload})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    result = await backend.attest(target)
+    payload["nested"]["k"].append(2)
+    payload["log_index"] = 99
+    assert result["entry"] == {"log_index": 1, "nested": {"k": [1]}}
+
+
+@pytest.mark.asyncio
+async def test_scitt_refuses_unusable_facts_as_attestation_error_not_keyerror():
+    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: {},
+                                "register": lambda s: {"ok": 1},
+                                "issuer": "i", "suite_id": "s"})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    with pytest.raises(AttestationError, match="not usable|era"):
+        await backend.attest(target)
+
+
+def test_a_typo_in_a_spec_is_an_attestation_error():
+    with pytest.raises(AttestationError, match="configuration"):
+        make_attestation({"kind": "rekor", "submet": lambda e: {}})
+
+
+def test_a_chain_with_no_backends_is_an_attestation_error():
+    with pytest.raises(AttestationError):
+        make_attestation({"kind": "chain"})
+
+
+def test_a_digest_requires_canonical_json():
+    from algovoi_keystone_archive.attestations import _digest
+
+    with pytest.raises(AttestationError, match="canonical JSON"):
+        _digest({"a": {1, 2}})          # a set has no stable JSON form
+
+
+@pytest.mark.asyncio
+async def test_a_reused_scitt_receipt_cannot_rewrite_the_record():
+    receipt = {"log_index": 1, "nested": {"k": [1]}}
+
+    backend = make_attestation({"kind": "scitt", "make_statement": lambda *a, **k: {},
+                               "register": lambda s: receipt, "issuer": "i", "suite_id": "s"})
+    facts = {"binding_ref": "sha256:" + "a" * 64, "action_type": "archive:notarize",
+             "outcome": "COMMITTED", "executed_at_ms": 1000,
+             "decision_ref": "sha256:" + "b" * 64, "execution_ref": "sha256:" + "c" * 64,
+             "era": 1, "habitat": "ab" * 32}
+    result = await backend.attest(AttestationTarget(facts["binding_ref"], facts))
+    receipt["nested"]["k"].append(2)
+    assert result["receipt"] == {"log_index": 1, "nested": {"k": [1]}}
+
+
+@pytest.mark.asyncio
+async def test_a_callable_value_is_copied_before_it_is_returned():
+    payload = {"receipt": {"k": [1]}}
+    backend = make_attestation({"kind": "callable", "fn": lambda f: payload})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    result = await backend.attest(target)
+    payload["receipt"]["k"].append(2)
+    assert result == {"receipt": {"k": [1]}}
+
+
+@pytest.mark.asyncio
+async def test_a_chain_report_does_not_alias_a_member_receipt():
+    payload = {"log_index": 1, "nested": {"k": [1]}}
+    backend = make_attestation({"kind": "chain", "backends": [
+        {"kind": "rekor", "submit": lambda e: payload}]})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    result = await backend.attest(target)
+    payload["nested"]["k"].append(2)
+    assert result["receipts"]["rekor"] == {"entry": {"log_index": 1, "nested": {"k": [1]}}}
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_holding_an_exotic_object_is_refused_not_shared():
+    class Opaque:
+        pass
+
+    backend = make_attestation({"kind": "callable", "fn": lambda f: {"x": Opaque()}})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    with pytest.raises(AttestationError, match="not plain data"):
+        await backend.attest(target)
+
+
+@pytest.mark.asyncio
+async def test_a_chain_copies_a_receipt_a_member_hands_back_raw():
+    class Shared(CallableBackend):
+        def __init__(self, payload):
+            super().__init__(lambda f: payload)
+            self.payload = payload
+
+        async def attest(self, target):
+            return self.payload            # deliberately un-copied
+
+    payload = {"log_index": 1, "nested": {"k": [1]}}
+    backend = make_attestation({"kind": "chain", "backends": [Shared(payload)]})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    result = await backend.attest(target)
+    payload["nested"]["k"].append(2)
+    assert result["receipts"]["callable"] == {"log_index": 1, "nested": {"k": [1]}}
