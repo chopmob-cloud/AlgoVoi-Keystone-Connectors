@@ -54,6 +54,8 @@ from typing import Any, Callable
 from algovoi_execution_ref import EXECUTION_OUTCOMES, execution_ref
 from algovoi_keystone_connect import keystone_ref
 
+from .attestations import AttestationTarget, make_attestation, redact
+
 __all__ = [
     "KeystoneArchiveError",
     "EXECUTION_OUTCOMES",
@@ -251,7 +253,8 @@ class KeystoneArchiveClient:
                  clock_ms: Callable[[], int] | None = None,
                  on_execution: Callable[[dict], None] | None = None,
                  anchor: Callable[[dict], Any] | None = None,
-                 anchor_timeout: float = 10.0) -> None:
+                 anchor_timeout: float = 10.0,
+                 attest: Any = None) -> None:
         if isinstance(decision_ref, str):
             decision_ref = _plain_key(decision_ref)
         if not (isinstance(decision_ref, str) and decision_ref):
@@ -324,7 +327,16 @@ class KeystoneArchiveClient:
             _timeout_ok = False
         if not _timeout_ok:
             raise KeystoneArchiveError("anchor_timeout must be a positive number")
+        if anchor is not None and attest is not None:
+            raise KeystoneArchiveError("pass either anchor or attest, not both")
+        # anchor= is the shorthand for the callable back-end; attest= selects from the
+        # registry in attestations.py (scitt, rekor, rfc3161, callable, chain).
         self._anchor = anchor
+        # The old anchor/anchor_error keys belong to the anchor= argument, not to every
+        # callable back-end: attest={"kind": "callable"} writes the new shape only.
+        self._legacy_keys = anchor is not None
+        self._attest = (make_attestation({"kind": "callable", "fn": anchor})
+                        if anchor is not None else make_attestation(attest))
         self._anchor_timeout = float(anchor_timeout)
         self.executions: list[dict] = []
         self.execution_ref: str | None = None
@@ -474,13 +486,17 @@ class KeystoneArchiveClient:
             raise KeystoneArchiveError(
                 "cannot compute the storage binding for the sealed entry")
 
-        # Transparency anchoring (SCITT): the caller supplies the statement builder and
-        # registration; the connector hands it the same validated facts it just bound.
-        # A transparency service must never change a sealed verdict, so a failure is
-        # recorded beside the binding and the write still stands.
+        # Attestation: the caller supplies the back-end (SCITT, Rekor, an RFC 3161 TSA, a plain
+        # callable, or a chain of them) and the connector hands it the validated facts and their
+        # binding digest. An attestation is never a gate: a failure is recorded beside the
+        # binding and the sealed write keeps the verdict it already earned.
+        attestation = None
         anchor_value = None
         anchor_error = None
-        if self._anchor is not None:
+        _legacy = self._legacy_keys
+        _noun = "anchor" if _legacy else "attestation"
+        _gerund = "anchoring" if _legacy else "attestation"
+        if self._attest is not None:
             facts = {
                 "action_type": ACTION_TYPE,
                 "decision_ref": self._decision_ref,
@@ -497,20 +513,32 @@ class KeystoneArchiveClient:
                 facts["bubble"] = dict(self._bubble)
                 facts["era"] = self._bubble["epoch"]
                 facts["habitat"] = self._bubble["habitat"]
-            # Registered off the loop and bounded by ONE deadline: the Transparency Service
-            # is a network peer, and a hung transport must not stall other notarizes.
+            def _attestation_record(value, error):
+                _status = "FAILED" if (error is not None or value is None) else "OK"
+                # Only a chain reports a status of its own (require="all" can fail after a
+                # receipt); a single back-end's receipt must not declare itself OK.
+                if (self._attest.kind == "chain" and isinstance(value, Mapping)
+                        and value.get("status") in ("OK", "FAILED")):
+                    _status = value["status"]
+                return {"backend": self._attest.name, "status": _status, "target": binding,
+                        "receipt": value, "error": error}
+
             async def _acall():
                 # Every path goes through here, so anything escaping wait_for is our own
-                # deadline rather than a TimeoutError raised inside the transport.
+                # deadline rather than a TimeoutError raised inside a transport.
                 try:
-                    if inspect.iscoroutinefunction(self._anchor):
-                        _v = await self._anchor(facts)
-                    else:
-                        _v = await asyncio.to_thread(self._anchor, facts)
-                        if inspect.isawaitable(_v):
-                            _v = await _v
+                    # Building the target validates the digest against the binding, so a
+                    # mismatch is recorded like any other attestation failure instead of
+                    # escaping after the entry was sealed.
+                    _target = AttestationTarget(binding, facts)
                 except Exception as exc:
-                    return None, _safe_exc_text(exc)
+                    return None, redact(_safe_exc_text(exc))
+                try:
+                    _v = await self._attest.attest(_target)
+                except Exception as exc:
+                    # _safe_exc_text first: a hostile exception can raise from its own __str__,
+                    # and an f-string here would replace the real failure with that one.
+                    return None, redact(_safe_exc_text(exc))
                 if _v is None:
                     return None, None
                 try:
@@ -518,51 +546,60 @@ class KeystoneArchiveClient:
                     # than deep-copied, because deepcopy trusts the returned object.
                     return await asyncio.to_thread(_plain_value, _v), None
                 except Exception as exc:
-                    return None, f"anchor result not plain data: {type(exc).__name__}"
+                    return None, f"{_noun} result not plain data: {type(exc).__name__}"
 
             try:
-                anchor_value, anchor_error = await asyncio.wait_for(
-                    _acall(), self._anchor_timeout)
+                anchor_value, anchor_error = await asyncio.wait_for(_acall(), self._anchor_timeout)
             except asyncio.CancelledError:
                 # The entry is already sealed, so it is journaled before anything escapes.
-                # An anchor that raises CancelledError itself is a transparency failure, not
-                # a cancelled task: the write stands and the caller is not told otherwise.
+                # A back-end that raises CancelledError itself is an attestation failure, not a
+                # cancelled task: the write stands and the caller is not told otherwise.
                 _task = asyncio.current_task()
                 _probe = getattr(_task, "cancelling", None)
-                # Task.cancelling() is 3.11+; on 3.10 the safe default is to treat this
-                # as a real cancellation and journal before re-raising.
+                # Task.cancelling() is 3.11+; on 3.10 the safe default is a real cancellation.
                 _real_cancel = True if not callable(_probe) else _probe() > 0
                 if _real_cancel:
                     try:
                         with contextlib.suppress(Exception):
                             self._record(scope, "COMMITTED", ts, result,
-                                         identity=(entry_id, seq, binding),
-                                         anchor=None, anchor_error="Cancelled during anchoring")
+                                         identity=(entry_id, seq, binding), anchor=None,
+                                         anchor_error=(f"Cancelled during {_gerund}"
+                                                       if _legacy else None),
+                                         attestation=_attestation_record(
+                                             None, f"Cancelled during {_gerund}"))
                     finally:
                         raise
-                anchor_value, anchor_error = None, "CancelledError raised by the anchor"
+                anchor_value, anchor_error = None, (
+                    f"CancelledError raised by the {_noun}")
             except (asyncio.TimeoutError, TimeoutError):
                 anchor_value, anchor_error = None, (
-                    f"TimeoutError: anchor exceeded {self._anchor_timeout}s")
+                    f"TimeoutError: {_noun} exceeded {self._anchor_timeout}s")
             except Exception as exc:
-                anchor_value, anchor_error = None, _safe_exc_text(exc)
+                anchor_value, anchor_error = None, redact(_safe_exc_text(exc))
             except BaseException:
                 # SystemExit and friends must not leave a sealed entry unjournaled.
                 try:
                     with contextlib.suppress(Exception):
                         self._record(scope, "COMMITTED", ts, result,
-                                     identity=(entry_id, seq, binding),
-                                     anchor=None, anchor_error="BaseException during anchoring")
+                                     identity=(entry_id, seq, binding), anchor=None,
+                                     anchor_error=(f"BaseException during {_gerund}"
+                                                   if _legacy else None),
+                                     attestation=_attestation_record(
+                                         None, f"BaseException during {_gerund}"))
                 finally:
                     raise
+            attestation = _attestation_record(anchor_value, anchor_error)
 
         self._record(scope, "COMMITTED", ts, result, identity=(entry_id, seq, binding),
-                     anchor=anchor_value, anchor_error=anchor_error)
+                     anchor=anchor_value if _legacy else None,
+                     anchor_error=anchor_error if _legacy else None,
+                     attestation=attestation)
         return result
 
     def _record(self, scope: str, outcome: str, ts: int, result: Any,
                 identity: tuple[str, int, str] | None = None,
-                anchor: Any = None, anchor_error: str | None = None) -> None:
+                anchor: Any = None, anchor_error: str | None = None,
+                attestation: dict | None = None) -> None:
         ref = archive_execution_ref(decision_ref=self._decision_ref, scope=scope,
                                     outcome=outcome, executed_at_ms=ts)
         rec = {"decision_ref": self._decision_ref, "scope": scope, "action_type": ACTION_TYPE,
@@ -574,6 +611,8 @@ class KeystoneArchiveClient:
             rec["entry_id"] = _eid
             rec["seq"] = _seq
             rec["binding_ref"] = _binding
+            if attestation is not None:
+                rec["attestation"] = attestation
             if anchor_error is not None:
                 rec["anchor_error"] = anchor_error
             elif anchor is not None:
@@ -609,7 +648,8 @@ def keystone_archive_client(client: Any, *, decision_ref: str,
                             clock_ms: Callable[[], int] | None = None,
                             on_execution: Callable[[dict], None] | None = None,
                             anchor: Callable[[dict], Any] | None = None,
-                            anchor_timeout: float = 10.0) -> KeystoneArchiveClient:
+                            anchor_timeout: float = 10.0,
+                            attest: Any = None) -> KeystoneArchiveClient:
     """Factory: wrap an async archive client, binding every notarize to ``decision_ref``.
 
     Optional Bubble context: supply ``bubble_authority_blob``, ``bubble_habitat`` and
@@ -623,4 +663,4 @@ def keystone_archive_client(client: Any, *, decision_ref: str,
                                  bubble_habitat=bubble_habitat,
                                  bubble_epoch=bubble_epoch,
                                  clock_ms=clock_ms, on_execution=on_execution, anchor=anchor,
-                                 anchor_timeout=anchor_timeout)
+                                 anchor_timeout=anchor_timeout, attest=attest)

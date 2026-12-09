@@ -1,0 +1,370 @@
+"""Attestation back-ends for algovoi-keystone-archive.
+
+Keystone binds a commerce decision to an execution, and the archive binds that execution to a
+sealed storage entry. An attestation adds a third, optional link: proof that the binding was
+registered somewhere the caller trusts. Several standards do that job -- a SCITT Transparency
+Service, a Rekor transparency log, an RFC 3161 timestamp authority -- and none of them should be
+baked into the connector. This module keeps the choice at configuration time.
+
+Design rules, all of which the tests pin:
+
+* **A back-end is injected, never imported.** A back-end is a mapping describing one of the kinds
+  below; the network machinery arrives as a caller-supplied callable. The connector therefore
+  carries no SCITT, Rekor or TSA dependency, and no credential ever passes through it.
+* **An attestation is an attestation, not a gate.** A failure, timeout or cancellation is
+  recorded beside the binding; the sealed write keeps the verdict it already earned.
+* **The target is the binding, not a copy of it.** Every back-end receives the same validated
+  facts and the same digest the record carries in ``binding_ref``, so a verifier compares one
+  value rather than trusting a narrative.
+* **Several options, one deadline.** A chain tries its back-ends in order and records each
+  attempt, and the caller still bounds the whole thing with a single timeout.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import re
+from collections.abc import Callable, Mapping
+from typing import Any
+
+__all__ = [
+    "AttestationError",
+    "AttestationTarget",
+    "CallableBackend",
+    "ChainBackend",
+    "RekorBackend",
+    "Rfc3161Backend",
+    "ScittBackend",
+    "make_attestation",
+    "redact",
+]
+
+
+class AttestationError(Exception):
+    """A back-end spec was malformed, or a back-end refused the target."""
+
+
+# Runs of 32+ token-ish characters, and URL query strings, are the two places a credential
+# usually leaks into an error message. Both are masked before anything is recorded.
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_\-]{32,}")
+_QUERY = re.compile(r"\?[^\s\"']*")
+_USERINFO = re.compile(r"//[^/@\s]+@")
+
+
+def _copy_plain(value: Any, depth: int = 0) -> Any:
+    """Deep copy plain containers; anything else is handed over as it is.
+
+    Facts are built by the adapter from strings, ints and at most one nested mapping, so this is
+    enough to give every back-end an object of its own without trusting a __deepcopy__.
+    """
+    if depth > 16:
+        raise AttestationError("attestation facts nested too deeply")
+    if isinstance(value, dict):
+        return {key: _copy_plain(item, depth + 1) for key, item in dict(value).items()}
+    if isinstance(value, (list, tuple)):
+        return [_copy_plain(item, depth + 1) for item in value]
+    return value
+
+
+def _exc_text(exc: BaseException) -> str:
+    """Type and message, without trusting the exception's own __str__."""
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except BaseException:
+        return f"{type(exc).__name__}: <unprintable>"
+
+
+def redact(text: str, limit: int = 400) -> str:
+    """Mask token-like runs and URL queries, then truncate. Never raises."""
+    try:
+        cleaned = _USERINFO.sub("//<redacted>@", str(text))
+        cleaned = _QUERY.sub("?<redacted>", cleaned)
+        cleaned = _TOKEN_RUN.sub("<redacted>", cleaned)
+        return cleaned[:limit]
+    except BaseException:                      # a hostile __str__ must not escape
+        return "<unprintable>"
+
+
+async def _invoke(fn, *args, **kwargs):
+    """Call an injected callable off the event loop; await it if it returns an awaitable."""
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args, **kwargs)
+    value = await asyncio.to_thread(fn, *args, **kwargs)
+    if inspect.isawaitable(value):
+        value = await value
+    return value
+
+
+class AttestationTarget:
+    """What a back-end is asked to attest: the validated facts and the binding digest."""
+
+    __slots__ = ("digest", "facts")
+
+    def __init__(self, digest: str, facts: Mapping[str, Any]) -> None:
+        if not isinstance(facts, Mapping):
+            raise AttestationError("attestation facts must be a mapping")
+        self.digest = _bare(digest)
+        # The digest a back-end attests must be the one the facts carry. Required, not
+        # "checked if present": the check is worth nothing on a target that omits the key.
+        if "binding_ref" not in facts:
+            raise AttestationError("attestation facts must carry binding_ref")
+        if _bare(facts["binding_ref"]) != self.digest:
+            raise AttestationError("attestation target must equal facts['binding_ref']")
+        # Every back-end gets its own copy of the whole thing, at every depth: a chain member
+        # must not rewrite what the next one attests, and a worker thread that outlives a
+        # timeout must not rewrite anything either.
+        self.facts = _copy_plain(dict(facts))
+
+    def copy(self) -> "AttestationTarget":
+        """A private target for one back-end: a chain member must not rewrite what the
+        next member attests, and a worker thread that outlives a timeout must not either."""
+        return AttestationTarget(self.digest, self.facts)
+
+    def __repr__(self) -> str:                 # no facts in the repr: logs leak
+        return f"AttestationTarget(digest={self.digest!r})"
+
+
+class CallableBackend:
+    """The escape hatch: any callable that takes the facts and returns a receipt.
+
+    Sync callables run in a worker thread; async ones are awaited. This is the only back-end
+    that does not require a transport, which is why it is the one adapters reach for first.
+    """
+
+    kind = "callable"
+
+    def __init__(self, fn: Callable[[Mapping[str, Any]], Any], name: str | None = None) -> None:
+        if not callable(fn):
+            raise AttestationError("callable back-end needs a callable")
+        self._fn = fn
+        self.name = name or "callable"
+
+    async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
+        # Off the loop: a transparency client that blocks on a socket must never hold the event
+        # loop, or the caller's timeout could not fire.
+        return await _invoke(self._fn, target.facts)
+
+
+class ScittBackend:
+    """A SCITT Transparency Service: sign a bind statement, ask the service to register it.
+
+    Both halves are injected -- ``make_statement(**fields)`` builds and validates the payload,
+    ``register(statement)`` returns the receipt. Bubble's ``scitt_binding`` module satisfies
+    both, but nothing here imports it.
+    """
+
+    kind = "scitt"
+
+    def __init__(self, make_statement: Callable[..., Any], register: Callable[..., Any],
+                 *, issuer: str, suite_id: str, name: str = "scitt") -> None:
+        for label, fn in (("make_statement", make_statement), ("register", register)):
+            if not callable(fn):
+                raise AttestationError(f"scitt back-end needs a callable {label}")
+        if not isinstance(issuer, str) or not issuer:
+            raise AttestationError("scitt back-end needs a non-empty issuer")
+        if not isinstance(suite_id, str) or not suite_id:
+            raise AttestationError("scitt back-end needs a non-empty suite_id")
+        self._make_statement = make_statement
+        self._register = register
+        self._issuer = issuer
+        self._suite_id = suite_id
+        self.name = name
+
+    async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
+        facts = target.facts
+        fields: dict[str, Any] = {
+            "iss": self._issuer,
+            "suite_id": self._suite_id,
+            "action_type": facts["action_type"],
+            "outcome": facts["outcome"],
+            "decision_ref": _bare(target.facts["decision_ref"]),
+            "execution_ref": _bare(facts["execution_ref"]),
+            "binding_ref": _bare(target.digest),
+            "ts": int(facts["executed_at_ms"]) // 1000,
+        }
+        # era/habitat exist only when a Bubble authority context was bound: a statement must
+        # carry the epoch the authority was valid under, and nothing invents one.
+        if "era" in facts:
+            fields["era"] = facts["era"]
+        if "habitat" in facts:
+            fields["habitat"] = _bare(facts["habitat"])
+        if "era" not in fields:
+            raise AttestationError(
+                "a bind statement needs the Bubble era; bind an authority context first")
+        statement = await _invoke(self._make_statement, "bind", **fields)
+        receipt = await _invoke(self._register, statement)
+        if not isinstance(receipt, Mapping) or not receipt:
+            raise AttestationError("scitt register returned no receipt")
+        return {"statement_digest": _digest(statement), "receipt": dict(receipt)}
+
+
+class RekorBackend:
+    """A sigstore Rekor transparency entry over the binding digest.
+
+    ``submit(entry)`` performs the HTTP exchange and returns the log response. The entry is a
+    hashedrekord-style claim: the digest, and nothing else about the document.
+    """
+
+    kind = "rekor"
+
+    def __init__(self, submit: Callable[[Mapping[str, Any]], Any], *, name: str = "rekor") -> None:
+        if not callable(submit):
+            raise AttestationError("rekor back-end needs a callable submit")
+        self._submit = submit
+        self.name = name
+
+    async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
+        entry = {
+            "kind": "hashedrekord",
+            "apiVersion": "0.0.1",
+            "spec": {"data": {"hash": {"algorithm": "sha256", "value": _bare(target.digest)}}},
+        }
+        response = await _invoke(self._submit, entry)
+        if not isinstance(response, Mapping) or not response:
+            raise AttestationError("rekor submit returned no log entry")
+        return {"entry": dict(response)}
+
+
+class Rfc3161Backend:
+    """An RFC 3161 timestamp over the binding digest.
+
+    ``submit(imprint)`` performs the TSA exchange and returns the timestamp token. Only the
+    digest leaves the process: the timestamp commits to the binding, not the document.
+    """
+
+    kind = "rfc3161"
+
+    def __init__(self, submit: Callable[[Mapping[str, Any]], Any], *, algorithm: str = "sha256",
+                 name: str = "rfc3161") -> None:
+        if not callable(submit):
+            raise AttestationError("rfc3161 back-end needs a callable submit")
+        if algorithm != "sha256":
+            raise AttestationError("only sha256 imprints are supported")
+        self._submit = submit
+        self.name = name
+
+    async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
+        imprint = {"algorithm": "sha256", "digest": _bare(target.digest)}
+        token = await _invoke(self._submit, imprint)
+        if not token:
+            # An empty token is a non-attestation, not an empty success.
+            raise AttestationError("rfc3161 submit returned no token")
+        return {"token": token if isinstance(token, (str, bytes)) else _digest(token)}
+
+
+class ChainBackend:
+    """Try several back-ends in order. Every attempt is reported, successes and failures.
+
+    ``require="any"`` (default) stops at the first receipt; ``require="all"`` asks every back-end
+    and reports FAILED if any of them failed. Nothing here raises for a back-end failure: the
+    report comes back as data so the caller can record it, and the sealed write still stands.
+    """
+
+    kind = "chain"
+
+    def __init__(self, backends, *, require: str = "any", name: str | None = None) -> None:
+        prepared = [make_attestation(spec) for spec in backends]
+        if not prepared:
+            raise AttestationError("chain back-end needs at least one back-end")
+        if require not in ("any", "all"):
+            raise AttestationError("chain require must be 'any' or 'all'")
+        # Labels are local: renaming a caller's instance would retroactively rename it inside
+        # another chain's report.
+        labels: list[str] = []
+        seen: dict[str, int] = {}
+        for backend in prepared:
+            count = seen.get(backend.name, 0)
+            seen[backend.name] = count + 1
+            label = backend.name if not count else f"{backend.name}#{count}"
+            while label in labels:                 # an explicit "x#1" may already be taken
+                label += "'"
+            labels.append(label)
+        self._backends = prepared
+        self._labels = labels
+        self._require = require
+        self.name = name or "chain[" + ",".join(labels) + "]"
+
+    async def attest(self, target: AttestationTarget) -> Mapping[str, Any] | None:
+        attempts: list[dict[str, Any]] = []
+        receipts: dict[str, Any] = {}
+        failures = 0
+        for label, backend in zip(self._labels, self._backends):
+            try:
+                receipt = await backend.attest(target.copy())
+                if not isinstance(receipt, Mapping) or not receipt:
+                    # A back-end that returns nothing usable has not attested anything; saying
+                    # OK here would dress a silent non-attestation up as evidence.
+                    raise AttestationError("back-end returned no usable receipt")
+                if isinstance(receipt, Mapping) and receipt.get("status") == "FAILED":
+                    # A nested chain reports its failures as data. Treating that as a receipt
+                    # would report an attestation that never happened.
+                    raise AttestationError("back-end reported failure")
+            except Exception as exc:
+                failures += 1
+                attempts.append({"backend": label, "status": "FAILED",
+                                 "error": redact(_exc_text(exc))})
+                continue
+            attempts.append({"backend": label, "status": "OK"})
+            receipts[label] = receipt
+            if self._require == "any":
+                break
+        # Attempts and receipts are built fresh on every call and nothing stores them, so
+        # they are handed back as they are rather than copied for no reason.
+        return {"attempts": attempts,
+                "receipts": receipts,
+                "status": "FAILED" if failures and (self._require == "all" or not receipts)
+                else "OK"}
+
+
+def _bare(digest: Any) -> str:
+    """A published ``sha256:<hex>`` ref reduced to bare lowercase hex."""
+    if not isinstance(digest, str):
+        raise AttestationError("a digest must be a string")
+    value = digest[7:] if digest.startswith("sha256:") else digest
+    if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise AttestationError("a digest must be 64 lowercase sha256 hex characters")
+    return value
+
+
+def _digest(value: Any) -> str:
+    """Content address of a statement, for records that cannot carry the statement itself."""
+    import hashlib
+    import json
+
+    try:
+        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    except Exception as exc:
+        raise AttestationError(f"statement is not serialisable: {type(exc).__name__}") from exc
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def make_attestation(spec: Any):
+    """Build a back-end from a configuration mapping, or from a bare callable.
+
+    ``None`` means no attestation. A callable is shorthand for ``{"kind": "callable"}``, which
+    keeps the older ``anchor=`` wiring working. Anything unrecognised fails here, at
+    construction time, rather than on the first sealed write.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, (CallableBackend, ScittBackend, RekorBackend, Rfc3161Backend,
+                         ChainBackend)):
+        return spec
+    if callable(spec):
+        return CallableBackend(spec)
+    if not isinstance(spec, Mapping):
+        raise AttestationError("an attestation spec must be a mapping or a callable")
+    kind = spec.get("kind")
+    body = {k: v for k, v in spec.items() if k != "kind"}
+    if kind == "callable":
+        return CallableBackend(**body)
+    if kind == "scitt":
+        return ScittBackend(**body)
+    if kind == "rekor":
+        return RekorBackend(**body)
+    if kind == "rfc3161":
+        return Rfc3161Backend(**body)
+    if kind == "chain":
+        return ChainBackend(**body)
+    raise AttestationError(f"unknown attestation kind {kind!r}")

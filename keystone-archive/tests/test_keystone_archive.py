@@ -1720,3 +1720,420 @@ def test_anchor_timeout_rejects_a_huge_int_with_the_documented_error():
     with pytest.raises(KeystoneArchiveError, match="anchor_timeout"):
         keystone_archive_client(FakeArchive(), decision_ref=DECISION,
                                 anchor=lambda f: None, anchor_timeout=10 ** 400)
+
+
+# --- multi-back-end attestation (attestations.py) -------------------------------------------
+from algovoi_keystone_archive.attestations import (  # noqa: E402
+    AttestationError, AttestationTarget, CallableBackend, make_attestation)
+
+def _scitt_pair(receipts=None):
+    """A stand-in for Bubble's make_statement/register pair."""
+    seen = {}
+
+    def make_statement(kind, **fields):
+        seen["kind"] = kind
+        seen["fields"] = fields
+        return {"typ": f"urn:bubble:stmt:{kind}", **fields}
+
+    def register(statement):
+        if receipts is not None:
+            receipts.append(statement)
+        return {"log_index": 7, "tree_size": 9}
+
+    return make_statement, register, seen
+
+
+@pytest.mark.asyncio
+async def test_scitt_backend_attests_the_binding_digest():
+    make_statement, register, seen = _scitt_pair()
+    habitat = "ab" * 32
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        bubble_authority_blob=_BLOB, bubble_habitat=habitat, bubble_epoch=_EPOCH,
+        attest={"kind": "scitt", "make_statement": make_statement, "register": register,
+                "issuer": "keystone-archive", "suite_id": "bubble-suite-1"})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+
+    att = rec["attestation"]
+    assert att["backend"] == "scitt"
+    assert att["status"] == "OK"
+    assert att["target"] == rec["binding_ref"]
+    assert att["receipt"]["receipt"] == {"log_index": 7, "tree_size": 9}
+    assert "anchor" not in rec and "anchor_error" not in rec
+
+    # the statement names the same digest the record carries, bare hex, plus the bound era
+    assert seen["kind"] == "bind"
+    fields = seen["fields"]
+    assert fields["binding_ref"] == rec["binding_ref"].removeprefix("sha256:")
+    assert fields["execution_ref"] == rec["execution_ref"].removeprefix("sha256:")
+    assert fields["era"] == _EPOCH
+    assert fields["habitat"] == habitat
+    assert fields["ts"] == rec["executed_at_ms"] // 1000
+
+
+@pytest.mark.asyncio
+async def test_scitt_backend_refuses_a_binding_without_an_era():
+    """A bind statement needs the epoch the authority was valid under: no context, no statement."""
+    make_statement, register, _ = _scitt_pair()
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        attest={"kind": "scitt", "make_statement": make_statement, "register": register,
+                "issuer": "keystone-archive", "suite_id": "bubble-suite-1"})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["attestation"]["status"] == "FAILED"
+    assert "era" in rec["attestation"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_rekor_backend_posts_a_hashedrekord_over_the_digest():
+    posted = []
+
+    def submit(entry):
+        posted.append(entry)
+        return {"logIndex": 42, "uuid": "abc"}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "rekor", "submit": submit})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert posted[0]["kind"] == "hashedrekord"
+    assert posted[0]["spec"]["data"]["hash"]["value"] == rec["binding_ref"].removeprefix("sha256:")
+    assert rec["attestation"]["receipt"]["entry"] == {"logIndex": 42, "uuid": "abc"}
+
+
+@pytest.mark.asyncio
+async def test_rfc3161_backend_timestamps_the_digest():
+    imprints = []
+
+    async def submit(imprint):
+        imprints.append(imprint)
+        return "MIAGCSqGSIb3DQEHAqCAMIACAQExDzANBgkqhkiG9w0BAQUFADCAB..."
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "rfc3161", "submit": submit})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert imprints[0]["algorithm"] == "sha256"
+    assert imprints[0]["digest"] == rec["binding_ref"].removeprefix("sha256:")
+    assert rec["attestation"]["receipt"]["token"].startswith("MIAG")
+
+
+@pytest.mark.asyncio
+async def test_chain_any_stops_at_the_first_receipt():
+    def broken(facts):
+        raise RuntimeError("rekor unavailable")
+
+    ok = []
+
+    def good(facts):
+        ok.append(facts["binding_ref"])
+        return {"receipt": "r"}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "chain", "require": "any",
+                                             "backends": [broken, good]})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    att = rec["attestation"]
+    assert att["status"] == "OK"
+    attempts = att["receipt"]["attempts"]
+    assert [a["status"] for a in attempts] == ["FAILED", "OK"]
+    assert ok == [rec["binding_ref"]]
+
+
+@pytest.mark.asyncio
+async def test_chain_all_reports_failure_but_never_changes_the_verdict():
+    def broken(facts):
+        raise RuntimeError("tsa down")
+
+    def good(facts):
+        return {"receipt": "r"}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "chain", "require": "all",
+                                             "backends": [broken, good]})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["binding_ref"].startswith("sha256:")
+    att = rec["attestation"]
+    assert att["status"] == "FAILED"
+    assert len(att["receipt"]["receipts"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_back_end_cannot_outlive_the_deadline():
+    import time as _time
+
+    def slow(facts):
+        _time.sleep(2.0)
+        return {"receipt": "late"}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "rekor", "submit": slow},
+                                     anchor_timeout=0.1)
+    t0 = _time.monotonic()
+    await client.notarize(data=b"doc")
+    elapsed = _time.monotonic() - t0
+    rec = client.executions[-1]
+    assert elapsed < 1.0
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["attestation"]["status"] == "FAILED"
+    assert rec["attestation"]["error"].startswith("TimeoutError")
+
+
+@pytest.mark.asyncio
+async def test_a_back_end_error_is_redacted_before_it_is_recorded():
+    def leaky(facts):
+        raise RuntimeError("POST https://ts.example/register?api_key=AKIAIOSFODNN7EXAMPLE"
+                           "&tok=" + "z" * 40)
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "rekor", "submit": leaky})
+    await client.notarize(data=b"doc")
+    err = client.executions[-1]["attestation"]["error"]
+    assert "AKIAIOSFODNN7EXAMPLE" not in err
+    assert "z" * 40 not in err
+    assert "<redacted>" in err
+
+
+@pytest.mark.asyncio
+async def test_attestation_is_absent_when_the_write_fails():
+    """A failed write must never reach the attestation path at all."""
+    called = []
+
+    def backend(facts):
+        called.append(facts)
+        return {"receipt": "r"}
+
+    class Broken:
+        async def notarize(self, **kwargs):
+            raise RuntimeError("archive down")
+
+    client = keystone_archive_client(Broken(), decision_ref=DECISION, attest=backend)
+    with pytest.raises(RuntimeError):
+        await client.notarize(data=b"doc")
+    assert called == []
+    assert "attestation" not in client.executions[-1]
+
+
+@pytest.mark.parametrize("spec, match", [
+    ({"kind": "nope"}, "unknown attestation kind"),
+    ({"kind": "chain", "backends": []}, "at least one"),
+    ({"kind": "scitt", "make_statement": lambda *a, **k: {}, "register": lambda s: {},
+      "issuer": "", "suite_id": "x"}, "issuer"),
+    ({"kind": "rfc3161", "submit": lambda i: None, "algorithm": "sha512"}, "sha256"),
+    ("not-a-spec", "mapping or a callable"),
+])
+def test_malformed_attestation_specs_fail_at_construction(spec, match):
+    with pytest.raises(AttestationError, match=match):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION, attest=spec)
+
+
+def test_a_chain_numbers_duplicate_back_end_names():
+    """Two anonymous callables in one chain must not collide."""
+    spec = {"kind": "chain", "backends": [lambda f: None, lambda f: None]}
+    backend = make_attestation(spec)
+    assert backend.name == "chain[callable,callable#1]"
+
+
+def test_anchor_and_attest_cannot_both_be_set():
+    with pytest.raises(KeystoneArchiveError, match="either anchor or attest"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                anchor=lambda f: None, attest=lambda f: None)
+
+
+@pytest.mark.asyncio
+async def test_scitt_backend_rejects_a_habitat_that_is_not_a_digest():
+    """Bubble's schema wants bare sha256 hex; a readable placeholder must fail loudly."""
+    make_statement, register, _ = _scitt_pair()
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        bubble_authority_blob=_BLOB, bubble_habitat="evm:1:0xdeadbeef", bubble_epoch=_EPOCH,
+        attest={"kind": "scitt", "make_statement": make_statement, "register": register,
+                "issuer": "keystone-archive", "suite_id": "bubble-suite-1"})
+    await client.notarize(data=b"doc")
+    att = client.executions[-1]["attestation"]
+    assert att["status"] == "FAILED"
+    assert "64 lowercase sha256" in att["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_back_end_returning_an_exotic_object_is_not_stored():
+    class Opaque:
+        pass
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest=lambda f: {"receipt": Opaque()})
+    await client.notarize(data=b"doc")
+    att = client.executions[-1]["attestation"]
+    assert att["status"] == "FAILED"
+    assert att["receipt"] is None
+    assert "not plain data" in att["error"]
+
+
+def test_attestation_target_refuses_a_digest_that_is_not_the_binding():
+    with pytest.raises(AttestationError, match="binding"):
+        AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "b" * 64})
+
+
+def test_attestation_target_refuses_a_malformed_digest():
+    with pytest.raises(AttestationError, match="64 lowercase"):
+        AttestationTarget("not-a-digest", {"binding_ref": "not-a-digest"})
+
+
+def test_chain_does_not_rename_or_share_its_children():
+    first = CallableBackend(lambda f: {"r": 1}, name="dup")
+    second = CallableBackend(lambda f: {"r": 2}, name="dup")
+    chain = make_attestation({"kind": "chain", "backends": [first, second]})
+    assert first.name == "dup" and second.name == "dup"
+    assert chain.name == "chain[dup,dup#1]"
+
+
+@pytest.mark.asyncio
+async def test_chain_result_is_a_copy_of_its_attempts():
+    def broken(facts):
+        raise RuntimeError("down")
+
+    chain = make_attestation({"kind": "chain", "backends": [broken, lambda f: {"r": 1}]})
+    result = await chain.attest(AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64}))
+    result["attempts"].append({"backend": "injected", "status": "OK"})
+    result["receipts"]["injected"] = {"r": 9}
+    again = await chain.attest(AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64}))
+    assert len(again["attempts"]) == 2
+    assert "injected" not in again["receipts"]
+
+
+@pytest.mark.asyncio
+async def test_chain_treats_a_receiptless_back_end_as_a_failure():
+    chain = make_attestation({"kind": "chain", "backends": [lambda f: None]})
+    result = await chain.attest(AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64}))
+    assert result["status"] == "FAILED"
+    assert result["attempts"][0]["status"] == "FAILED"
+    assert "no usable receipt" in result["attempts"][0]["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [{}, "", 0, False, ["r"], "receipt"])
+async def test_a_chain_rejects_a_receipt_that_is_not_a_mapping(bad):
+    chain = make_attestation({"kind": "chain", "backends": [lambda f: bad]})
+    result = await chain.attest(AttestationTarget("sha256:" + "a" * 64,
+                                                  {"binding_ref": "sha256:" + "a" * 64}))
+    assert result["status"] == "FAILED"
+    assert result["attempts"][0]["status"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_nested_facts_are_copied_for_each_chain_member():
+    """A member that mutates a nested list must not change what the next member sees."""
+    seen = {}
+
+    def vandal(facts):
+        facts["nested"][0].append("injected")
+        return {"r": 1}
+
+    def witness(facts):
+        seen["nested"] = list(facts["nested"])
+        return {"r": 2}
+
+    base_facts = {"binding_ref": "sha256:" + "a" * 64, "nested": [{"k": []}]}
+    chain = make_attestation({"kind": "chain", "require": "all",
+                              "backends": [vandal, witness]})
+    await chain.attest(AttestationTarget(base_facts["binding_ref"], base_facts))
+    assert seen["nested"] == [{"k": []}]
+    assert base_facts["nested"] == [{"k": []}]
+
+
+@pytest.mark.asyncio
+async def test_redact_masks_url_userinfo():
+    from algovoi_keystone_archive.attestations import redact
+
+    cleaned = redact("POST https://user:hunter2@tsa.example/ts failed")
+    assert "hunter2" not in cleaned
+    assert "//<redacted>@" in cleaned
+
+
+@pytest.mark.asyncio
+async def test_one_chain_member_cannot_rewrite_what_the_next_attests():
+    seen = {}
+
+    def vandal(facts):
+        facts["binding_ref"] = "sha256:" + "0" * 64
+        facts["bubble"]["habitat"] = "rewritten"
+        return {"r": 1}
+
+    def witness(facts):
+        seen["binding_ref"] = facts["binding_ref"]
+        seen["habitat"] = facts["bubble"]["habitat"]
+        return {"r": 2}
+
+    habitat = "ab" * 32
+    client = keystone_archive_client(
+        FakeArchive(), decision_ref=DECISION,
+        bubble_authority_blob=_BLOB, bubble_habitat=habitat, bubble_epoch=_EPOCH,
+        attest={"kind": "chain", "require": "all", "backends": [vandal, witness]})
+    await client.notarize(data=b"doc")
+    rec = client.executions[-1]
+    assert seen["binding_ref"] == rec["binding_ref"]
+    assert seen["habitat"] == habitat
+    assert rec["binding_ref"].endswith(rec["binding_ref"][7:])
+
+
+@pytest.mark.asyncio
+async def test_a_nested_chain_reporting_failure_is_not_taken_as_success():
+    def broken(facts):
+        raise RuntimeError("down")
+
+    inner = {"kind": "chain", "require": "all", "backends": [broken]}
+    outer = {"kind": "chain", "require": "any", "backends": [inner, lambda f: {"r": "ok"}]}
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION, attest=outer)
+    await client.notarize(data=b"doc")
+    att = client.executions[-1]["attestation"]
+    assert att["status"] == "OK"
+    assert [a["status"] for a in att["receipt"]["attempts"]] == ["FAILED", "OK"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_an_attestation_writes_only_the_new_shape():
+    import asyncio as _asyncio
+
+    started = _asyncio.Event()
+
+    async def slow(facts):
+        started.set()
+        await _asyncio.sleep(5)
+        return {"r": 1}
+
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "rekor", "submit": slow})
+    task = _asyncio.create_task(client.notarize(data=b"doc"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(_asyncio.CancelledError):
+        await task
+    rec = client.executions[-1]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["attestation"]["status"] == "FAILED"
+    assert "anchor_error" not in rec and "anchor" not in rec
+
+
+@pytest.mark.asyncio
+async def test_a_back_end_that_returns_nothing_is_not_a_success():
+    client = keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                     attest={"kind": "callable", "fn": lambda f: None})
+    await client.notarize(data=b"doc")
+    att = client.executions[-1]["attestation"]
+    assert att["status"] == "FAILED"
+    assert att["receipt"] is None
+
+
+def test_attestation_target_refuses_deeply_nested_facts():
+    deep: dict = {}
+    for _ in range(20):
+        deep = {"n": deep}
+    facts = {"binding_ref": "sha256:" + "a" * 64, "extra": deep}
+    with pytest.raises(AttestationError, match="nested too deeply"):
+        AttestationTarget(facts["binding_ref"], facts)

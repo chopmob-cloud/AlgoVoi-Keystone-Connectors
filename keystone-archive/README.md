@@ -106,10 +106,64 @@ client = keystone_archive_client(archive, decision_ref=decision_ref,
                                 bubble_epoch=epoch, anchor=anchor)
 ```
 
-The statement contents are fixed by the Bubble binding profile
-([`BUBBLE-SCITT-BIND-PROFILE.md`](https://github.com/chopmob-cloud/algovoi-bubble/blob/main/docs/BUBBLE-SCITT-BIND-PROFILE.md)):
+The statement contents are recorded in
+[`BUBBLE-SCITT-BIND-PROFILE.md`](https://github.com/chopmob-cloud/algovoi-bubble/blob/main/docs/BUBBLE-SCITT-BIND-PROFILE.md):
 kind `bind`, the three refs as bare SHA-256 hex, the keystone outcome vocabulary, and the epoch
-and habitat taken from the authority context rather than invented by the adapter.
+and habitat taken from the authority context rather than invented by the adapter. The statement
+itself is SCITT as published (RFC 9943 architecture, RFC 9942 receipts); nothing here adds a
+wire format or a conformance regime.
+
+## Choosing an attestation back-end
+
+`anchor=` is one option, not the only one. `attest=` selects a back-end from a small registry,
+so a deployment can change standards without changing the connector. Every kind below is
+injected: the transport arrives from the caller, so no SCITT, Rekor or TSA dependency enters the
+package and no credential passes through it.
+
+| `attest=` | What it attests with | Needs |
+|---|---|---|
+| `{"kind": "callable", "fn": fn}` | anything you like | a callable taking the facts; equivalent to `anchor=` |
+| `{"kind": "scitt", ...}` | a SCITT `bind` statement, registered with a Transparency Service | `make_statement`, `register`, `issuer`, `suite_id` |
+| `{"kind": "rekor", "submit": fn}` | a hashedrekord entry over the binding digest | a submit callable |
+| `{"kind": "rfc3161", "submit": fn}` | an RFC 3161 timestamp over the binding digest | a submit callable |
+| `{"kind": "chain", "backends": [...], "require": "any"}` | several of the above, in order | at least one back-end |
+
+Every back-end receives the same validated facts and the same digest the record carries in
+`binding_ref`, and the record states which one ran:
+
+```python
+rec["attestation"] = {
+    "backend": "scitt",              # or "rekor", "rfc3161", "chain[...]", "callable"
+    "status": "OK",                  # "FAILED" opens no window on the verdict
+    "target": "sha256:...",          # always equal to rec["binding_ref"]
+    "receipt": {...},                # plain data, rebuilt rather than trusted
+    "error": None,                   # type and message, token-like runs redacted
+}
+```
+
+`anchor=` keeps writing the older `anchor` / `anchor_error` keys for compatibility; the new
+`attestation` object is written either way. Rules that hold for every back-end:
+
+- **One deadline.** The whole attestation, chain included, is bounded by `anchor_timeout` and run
+  off the event loop. A sync transport cannot stall other notarizes.
+- **No gate.** A raise, timeout, cancellation or `BaseException` is recorded with the binding and
+  the sealed write keeps `COMMITTED`.
+- **No aliasing, no secrets in errors.** The receipt is rebuilt as plain data before it is
+  stored, and error text has URL userinfo, query strings and 32+ character token runs masked.
+  Receipts themselves are stored as they arrive: masking them would destroy an RFC 3161 token
+  or a signature, so a back-end must not put a credential in a receipt. Values must be plain
+  data (str, int, float, bool, bytes, list, dict); an exotic object is refused and the record
+  says so.
+- **Digests in, digests out.** The `scitt` back-end needs `decision_ref`, `execution_ref` and
+  `binding_ref` as 64-character lowercase sha256 hex, because Bubble's statement schema
+  rejects anything else; the `sha256:` prefix is stripped, not tolerated.
+- **The facts are the binding, including the Bubble blob.** Every back-end receives
+  `bubble.authority_blob`, `era` and `habitat` when a context is bound, so a back-end that only
+  needs to timestamp a digest should read `binding_ref` and ignore the rest rather than forward
+  the context onward. Only a chain's own report may declare a status; a plain callable that
+  returns `{"status": "FAILED"}` is still recorded `OK`, because its receipt is not a report.
+- **Fail at construction.** An unknown kind, a missing callable or an empty chain raises before
+  the first sealed write, not during one.
 
 ## Install
 
