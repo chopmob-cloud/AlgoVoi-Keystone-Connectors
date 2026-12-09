@@ -2422,3 +2422,32 @@ async def test_a_chain_copies_a_receipt_a_member_hands_back_raw():
     result = await backend.attest(target)
     payload["nested"]["k"].append(2)
     assert result["receipts"]["callable"] == {"log_index": 1, "nested": {"k": [1]}}
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_member_report_is_a_failed_attempt_not_an_exception():
+    class Huge(CallableBackend):
+        def __init__(self):
+            super().__init__(lambda f: {})
+
+        async def attest(self, target):
+            node = {"leaf": 1}
+            for _ in range(30):
+                node = {"l": node, "r": node}
+            return {"report": node}
+
+    backend = make_attestation({"kind": "chain", "backends": [Huge()]})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    result = await backend.attest(target)          # must report, not raise
+    assert result["status"] == "FAILED"
+    assert result["attempts"][0]["status"] == "FAILED"
+    assert "too large" in result["attempts"][0]["error"]
+
+
+def test_an_exotic_mapping_key_is_refused():
+    class Key:
+        pass
+
+    facts = {"binding_ref": "sha256:" + "a" * 64, "extra": {Key(): 1}}
+    with pytest.raises(AttestationError, match="not plain data|plain scalars"):
+        AttestationTarget(facts["binding_ref"], facts)

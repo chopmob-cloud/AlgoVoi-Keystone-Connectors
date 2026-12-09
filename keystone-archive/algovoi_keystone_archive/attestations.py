@@ -69,7 +69,15 @@ def _copy_plain(value: Any, _budget: list | None = None) -> Any:
     if value is None or type(value) in (bool, int, float, str, bytes):
         return value
     if isinstance(value, Mapping):
-        return {key: _copy_plain(item, _budget) for key, item in dict(value).items()}
+        out = {}
+        for key, item in dict(value).items():
+            # Keys are copied too: an exotic or mutable key would otherwise be shared, and a
+            # non-scalar one is not a usable mapping key once rebuilt.
+            plain_key = _copy_plain(key, _budget)
+            if not isinstance(plain_key, (str, int, float, bool, bytes, type(None))):
+                raise AttestationError("mapping keys must be plain scalars")
+            out[plain_key] = _copy_plain(item, _budget)
+        return out
     if isinstance(value, (list, tuple)):
         return [_copy_plain(item, _budget) for item in value]
     raise AttestationError(f"{type(value).__name__} is not plain data")
@@ -352,14 +360,16 @@ class ChainBackend:
                     # A back-end that returns nothing usable has not attested anything; saying
                     # OK here would dress a silent non-attestation up as evidence.
                     raise AttestationError("back-end returned no usable receipt")
-                if isinstance(receipt, Mapping) and receipt.get("status") == "FAILED":
+                # Copied here, inside the try: a report too large to rebuild is a failure of
+                # this member, not an exception escaping the chain's promise that it reports.
+                receipt = _copy_plain(receipt)
+                if receipt.get("status") == "FAILED":
                     # A nested chain reports its failures as data. Treating that as a receipt
                     # would report an attestation that never happened, but discarding the report
                     # would hide which part of the chain failed and why.
                     failures += 1
                     attempts.append({"backend": label, "status": "FAILED",
-                                     "error": "back-end reported failure",
-                                     "report": _copy_plain(receipt)})
+                                     "error": "back-end reported failure", "report": receipt})
                     continue
             except Exception as exc:
                 failures += 1
@@ -367,7 +377,7 @@ class ChainBackend:
                                  "error": redact(_exc_text(exc))})
                 continue
             attempts.append({"backend": label, "status": "OK"})
-            receipts[label] = _copy_plain(receipt)
+            receipts[label] = receipt          # already a private copy
             if self._require == "any":
                 break
         # Attempts and receipts are built fresh on every call and nothing stores them, so
