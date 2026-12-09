@@ -2547,10 +2547,9 @@ async def test_a_str_subclass_token_is_not_handed_back_by_reference():
 
     backend = make_attestation({"kind": "rfc3161", "submit": lambda i: Token("abc")})
     target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
-    result = await backend.attest(target)
-    # A subclass is not handed back: it is reduced to its content address, a plain str.
-    assert type(result["token"]) is str
-    assert result["token"].startswith("sha256:")
+    # A subclass is not handed back and not accepted: a token is an exact str or bytes.
+    with pytest.raises(AttestationError, match="no token"):
+        await backend.attest(target)
 
 
 def test_a_mapping_that_lies_on_a_second_read_is_caught():
@@ -2576,6 +2575,25 @@ def test_a_mapping_that_lies_on_a_second_read_is_caught():
     facts = Shifty()
     target = AttestationTarget("sha256:" + "a" * 64, facts)
     assert target.facts["binding_ref"] == "sha256:" + "a" * 64
+
+
+def test_a_deeply_nested_statement_digest_is_an_attestation_error():
+    from algovoi_keystone_archive.attestations import _digest
+
+    deep: list = []
+    for _ in range(20000):
+        deep = [deep]
+    with pytest.raises(AttestationError, match="canonical JSON"):
+        _digest({"deep": deep})
+
+
+@pytest.mark.parametrize("bad", [1, True, [0], 3.5])
+@pytest.mark.asyncio
+async def test_a_truthy_non_token_is_not_a_timestamp(bad):
+    backend = make_attestation({"kind": "rfc3161", "submit": lambda i: bad})
+    target = AttestationTarget("sha256:" + "a" * 64, {"binding_ref": "sha256:" + "a" * 64})
+    with pytest.raises(AttestationError, match="no token"):
+        await backend.attest(target)
 
 
 def test_a_str_subclass_digest_is_refused():

@@ -335,9 +335,12 @@ class Rfc3161Backend:
             raise AttestationError("rfc3161 submit returned no token")
         if type(token) in (str, bytes):
             return {"token": token}
-        # Anything else must be a statement-like mapping; a str subclass is refused rather than
-        # handed back by reference.
-        return {"token": _digest(token)}
+        # Anything else must be a statement-like mapping: a timestamp token is a string, and a
+        # truthy scalar or list is not an attestation. Copied first, so a hostile Mapping gives
+        # AttestationError rather than whatever it raises.
+        if not isinstance(token, Mapping):
+            raise AttestationError("rfc3161 submit returned no token")
+        return {"token": _digest(_copy_plain(token))}
 
 
 class ChainBackend:
