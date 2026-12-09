@@ -293,3 +293,263 @@ async def test_malformed_archive_doc_hash_records_failed(bad):
     rec = client.executions[0]
     assert rec["outcome"] == "FAILED"  # the write happened, so a FAILED record MUST exist
     assert "binding_ref" not in rec
+
+
+# --- bubble context passthrough -----------------------------------------------
+
+class BubbleAwareFakeArchive(FakeArchive):
+    """Extends FakeArchive to capture the bubble context kwargs forwarded by the adapter."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.last_bubble: dict = {}
+
+    async def notarize(self, *, data=None, doc_hash=None, title="", content_type="",
+                       bubble_authority_blob=None, bubble_habitat=None, bubble_epoch=None):
+        self.last_bubble = {
+            "bubble_authority_blob": bubble_authority_blob,
+            "bubble_habitat": bubble_habitat,
+            "bubble_epoch": bubble_epoch,
+        }
+        # delegate to parent without the bubble kwargs it does not know about
+        return await super().notarize(data=data, doc_hash=doc_hash, title=title, content_type=content_type)
+
+
+_BLOB = "eyJhbGciOiJNTC1EU0EtNjUifQ.eyJlcG9jaCI6MTJ9.dGVzdA"  # opaque b64url blob
+_HAB = "evm:1:0xdeadbeef"
+_EPOCH = 12
+
+
+@pytest.mark.asyncio
+async def test_bubble_context_stored_in_committed_record():
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"authorized document")
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["bubble"] == {"authority_blob": _BLOB, "habitat": _HAB, "epoch": _EPOCH}
+
+
+@pytest.mark.asyncio
+async def test_bubble_context_forwarded_to_archive():
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc")
+    assert arc.last_bubble["bubble_authority_blob"] == _BLOB
+    assert arc.last_bubble["bubble_habitat"] == _HAB
+    assert arc.last_bubble["bubble_epoch"] == _EPOCH
+
+
+@pytest.mark.asyncio
+async def test_no_bubble_context_gives_no_bubble_field():
+    """Backward compat: existing clients without bubble context are unchanged."""
+    arc = FakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION)
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    assert "bubble" not in rec
+
+
+@pytest.mark.asyncio
+async def test_bubble_context_absent_from_failed_record():
+    """A failed write never carries a bubble context — do not bind an authority to nothing."""
+    arc = BubbleAwareFakeArchive(fail=True)
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    with pytest.raises(RuntimeError):
+        await client.notarize(data=b"x")
+    rec = client.executions[0]
+    assert rec["outcome"] == "FAILED"
+    assert "bubble" not in rec
+
+
+def test_bubble_context_partial_raises():
+    """All three bubble fields are required; any subset is refused at construction."""
+    with pytest.raises(KeystoneArchiveError, match="all three"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob=_BLOB)
+    with pytest.raises(KeystoneArchiveError, match="all three"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob=_BLOB, bubble_habitat=_HAB)
+    with pytest.raises(KeystoneArchiveError, match="all three"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_epoch=_EPOCH)
+
+
+def test_bubble_epoch_bool_raises():
+    with pytest.raises(KeystoneArchiveError, match="bubble_epoch must be an int"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob=_BLOB,
+                                bubble_habitat=_HAB,
+                                bubble_epoch=True)
+
+
+def test_bubble_authority_blob_empty_raises():
+    with pytest.raises(KeystoneArchiveError, match="bubble_authority_blob"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob="",
+                                bubble_habitat=_HAB,
+                                bubble_epoch=0)
+
+
+# --- additional coverage for review findings ---------------------------------
+
+def test_bubble_negative_epoch_raises():
+    """Epochs are non-negative."""
+    with pytest.raises(KeystoneArchiveError, match="non-negative"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob=_BLOB,
+                                bubble_habitat=_HAB,
+                                bubble_epoch=-1)
+
+
+def test_bubble_habitat_non_string_raises():
+    with pytest.raises(KeystoneArchiveError, match="bubble_habitat"):
+        keystone_archive_client(FakeArchive(), decision_ref=DECISION,
+                                bubble_authority_blob=_BLOB,
+                                bubble_habitat=42,
+                                bubble_epoch=0)
+
+
+@pytest.mark.asyncio
+async def test_bubble_context_not_forwarded_to_unaware_archive():
+    """An archive without bubble params still works; the context is stored but not forwarded."""
+    arc = FakeArchive()  # no bubble_* params in its notarize signature
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    # Must not raise TypeError; notarize succeeds and bubble is in the record.
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["bubble"] == {"authority_blob": _BLOB, "habitat": _HAB, "epoch": _EPOCH}
+
+
+@pytest.mark.asyncio
+async def test_bound_context_cannot_be_overridden_by_caller_kwarg():
+    """Caller-supplied bubble kwargs in notarize() are overwritten by the bound context."""
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    # Caller tries to inject a different blob — the bound context must win.
+    await client.notarize(data=b"doc", bubble_authority_blob="INJECTED")
+    # The archive receives the bound blob, not the injected one.
+    assert arc.last_bubble["bubble_authority_blob"] == _BLOB
+    # The record always carries the bound context.
+    assert client.executions[0]["bubble"]["authority_blob"] == _BLOB
+
+
+@pytest.mark.asyncio
+async def test_bubble_record_is_a_snapshot():
+    """Mutating the returned record dict does not affect the client\'s internal state."""
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    original_blob = rec["bubble"]["authority_blob"]
+    rec["bubble"]["authority_blob"] = "TAMPERED"
+    # A second notarize should still use the original blob.
+    await client.notarize(data=b"doc2")
+    assert client.executions[1]["bubble"]["authority_blob"] == original_blob
+
+
+# --- tests for round-2 review fixes ------------------------------------------
+
+@pytest.mark.asyncio
+async def test_caller_bubble_kwargs_stripped_when_no_context_bound():
+    """An unbound client must strip any caller-supplied bubble_* kwargs before the archive call."""
+    arc = BubbleAwareFakeArchive()  # accepts bubble kwargs
+    client = keystone_archive_client(arc, decision_ref=DECISION)  # no bubble context
+    # Caller supplies bubble kwargs directly — they must be stripped, not forwarded.
+    await client.notarize(data=b"doc", bubble_authority_blob="INJECTED",
+                          bubble_habitat="evm:1:0x1", bubble_epoch=1)
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    assert "bubble" not in rec
+    # Archive must not receive them either.
+    assert arc.last_bubble["bubble_authority_blob"] is None
+
+
+@pytest.mark.asyncio
+async def test_partial_bubble_param_archive_does_not_forward():
+    """An archive with only one or two bubble_* params is not forwarded to."""
+
+    class OneBubbleParamArchive(FakeArchive):
+        """Declares only bubble_authority_blob — missing the other two."""
+        async def notarize(self, *, data=None, doc_hash=None, title="", content_type="",
+                           bubble_authority_blob=None):
+            return await super().notarize(data=data, doc_hash=doc_hash,
+                                          title=title, content_type=content_type)
+
+    arc = OneBubbleParamArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    # Must not raise TypeError; the incomplete-signature archive is treated as unaware.
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    # Bubble context still stored in the record.
+    assert rec["bubble"] == {"authority_blob": _BLOB, "habitat": _HAB, "epoch": _EPOCH}
+
+
+# --- tests for round-3 review fixes ------------------------------------------
+
+@pytest.mark.asyncio
+async def test_bubble_forwarded_true_for_aware_archive():
+    """Record carries bubble_forwarded=True when the archive accepted all three kwargs."""
+    arc = BubbleAwareFakeArchive()
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["bubble_forwarded"] is True
+
+
+@pytest.mark.asyncio
+async def test_bubble_forwarded_false_for_unaware_archive():
+    """Record carries bubble_forwarded=False when the archive has no bubble params."""
+    arc = FakeArchive()  # no bubble params
+    client = keystone_archive_client(arc, decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    await client.notarize(data=b"doc")
+    rec = client.executions[0]
+    assert rec["outcome"] == "COMMITTED"
+    assert rec["bubble_forwarded"] is False
+
+
+def test_no_notarize_method_does_not_crash_construction():
+    """A client without notarize causes no AttributeError at construction; _bubble_forward=False."""
+    class NoNotarizeClient:
+        pass  # no notarize method
+
+    # Construction must succeed even though client.notarize raises AttributeError
+    # inside inspect.signature — the except clause catches it.
+    client = keystone_archive_client(NoNotarizeClient(), decision_ref=DECISION,
+                                     bubble_authority_blob=_BLOB,
+                                     bubble_habitat=_HAB,
+                                     bubble_epoch=_EPOCH)
+    # The capability check gracefully failed; forwarding is disabled.
+    assert client._bubble_forward is False
+
